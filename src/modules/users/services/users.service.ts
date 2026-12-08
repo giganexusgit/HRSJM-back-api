@@ -33,6 +33,7 @@ export interface UserProfile {
   membership_category?: string | null;
   membership_number?: string | null;
   membership_days_remaining?: number | null;
+  is_lifetime?: boolean;
   assistance_status?: string | null;
   account_type?: 'general' | 'member' | 'seeker' | 'admin';
 }
@@ -127,9 +128,11 @@ export class UsersService {
     let membershipCategory: string | null = null;
     let membershipNumber: string | null = null;
     let membershipDaysRemaining: number | null = null;
+    let membershipHasRecord = false;
 
     if (membershipOrStatus && typeof membershipOrStatus === 'object') {
       const m = membershipOrStatus as MembershipEntity;
+      membershipHasRecord = true;
       membershipStatus = m.status;
       membershipExpiresAt = m.expiry_date ? new Date(m.expiry_date).toISOString() : null;
       membershipStartDate = m.start_date ? new Date(m.start_date).toISOString() : null;
@@ -149,6 +152,9 @@ export class UsersService {
     let accountType: 'general' | 'member' | 'seeker' | 'admin' = 'general';
     if (roleNames.some((r) => ['ADMIN', 'SUPER_ADMIN'].includes(r))) {
       accountType = 'admin';
+      // Admin accounts have lifetime validity with no expiration date
+      membershipExpiresAt = null;
+      membershipDaysRemaining = null;
     } else if (
       (roleNames.includes('MEMBER') && membershipStatus !== 'PENDING' && membershipStatus !== 'UNDER_REVIEW') ||
       membershipStatus === 'ACTIVE' ||
@@ -184,6 +190,7 @@ export class UsersService {
       membership_category: membershipCategory,
       membership_number: membershipNumber,
       membership_days_remaining: membershipDaysRemaining,
+      is_lifetime: accountType === 'admin' || (membershipHasRecord && !membershipExpiresAt),
       assistance_status: assistanceStatus ?? null,
       account_type: accountType,
     };

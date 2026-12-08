@@ -10,6 +10,7 @@ import { Brackets, DataSource, In, IsNull, Repository } from 'typeorm';
 import * as bcrypt from 'bcryptjs';
 import { createHash, randomBytes } from 'crypto';
 import { UserEntity } from '../../users/entities/user.entity';
+import { UserRoleEntity } from '../../users/entities/user-role.entity';
 import { RefreshTokenEntity } from '../../users/entities/refresh-token.entity';
 import { PasswordResetTokenEntity } from '../../users/entities/password-reset-token.entity';
 import { AdminResetPasswordDto } from '../dto/admin-reset-password.dto';
@@ -1163,6 +1164,9 @@ export class MembershipsService {
     }
 
     if (membership) {
+      if (await this.isUserAdmin(userId)) {
+        membership.expiry_date = null;
+      }
       const payment = await this.payments.findOne({
         where: { membership_id: membership.id },
         order: { created_at: 'DESC' },
@@ -1864,12 +1868,15 @@ export class MembershipsService {
 
   async getDigitalId(membershipNumber: string): Promise<Record<string, unknown>> {
     const membership = await this.findByMembershipNumber(membershipNumber);
+    const isAdmin = await this.isUserAdmin(membership.user_id);
+    const expiryDate = isAdmin ? null : membership.expiry_date;
     return {
       membershipNumber: membership.membership_number,
       category: membership.category ? { id: membership.category.id, name: membership.category.name, code: membership.category.code } : null,
       status: membership.status,
       startDate: membership.start_date,
-      expiryDate: membership.expiry_date,
+      expiryDate,
+      isLifetime: isAdmin || !expiryDate,
       memberName: membership.user?.full_name || 'Member',
       mobileNumber: membership.user?.mobile_number,
       email: membership.user?.email,
@@ -1879,15 +1886,29 @@ export class MembershipsService {
 
   async validateMembership(membershipNumber: string): Promise<Record<string, unknown>> {
     const membership = await this.findByMembershipNumber(membershipNumber);
-    const valid = this.isCurrentlyValid(membership);
+    const isAdmin = await this.isUserAdmin(membership.user_id);
+    const valid = isAdmin ? membership.status === MembershipStatus.ACTIVE : this.isCurrentlyValid(membership);
+    const expiryDate = isAdmin ? null : membership.expiry_date;
     return {
       valid,
       status: membership.status,
       category: membership.category?.name || 'Standard',
-      expiryDate: membership.expiry_date,
+      expiryDate,
+      isLifetime: isAdmin || !expiryDate,
       memberName: membership.user?.full_name || 'Member',
       checkedAt: new Date().toISOString(),
     };
+  }
+
+  private async isUserAdmin(userId: string): Promise<boolean> {
+    if (!userId) return false;
+    const userRoles = await this.dataSource
+      .getRepository(UserRoleEntity)
+      .find({ where: { user_id: userId }, relations: ['role'] });
+    return userRoles.some((ur) => {
+      const name = ur.role?.name?.toUpperCase();
+      return name === 'ADMIN' || name === 'SUPER_ADMIN';
+    });
   }
 
   async findByMembershipNumber(membershipNumber: string): Promise<MembershipEntity> {
