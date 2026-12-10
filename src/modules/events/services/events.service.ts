@@ -38,6 +38,7 @@ export class EventsService {
     const skip = (page - 1) * limit;
 
     // 0. Automatically mark past UPCOMING events as COMPLETED when end date has passed
+    //    unless an admin updated the event after its scheduled end/start time.
     try {
       await this.eventRepo
         .createQueryBuilder()
@@ -48,6 +49,7 @@ export class EventsService {
           '((end_at IS NOT NULL AND end_at < :now) OR (end_at IS NULL AND start_at < :now))',
           { now: new Date() },
         )
+        .andWhere('updated_at <= COALESCE(end_at, start_at)')
         .execute();
     } catch {
       // Ignore update errors if read-only or concurrent
@@ -227,6 +229,7 @@ export class EventsService {
       is_donation_enabled: event.is_donation_enabled,
       donation_message: event.donation_message,
       updated_by: userId ?? null,
+      updated_at: new Date(),
       start_at: dto.start_at ? new Date(dto.start_at) : event.start_at,
       end_at: dto.end_at !== undefined ? (dto.end_at ? new Date(dto.end_at) : null) : event.end_at,
     });
