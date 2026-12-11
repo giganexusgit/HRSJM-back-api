@@ -108,6 +108,12 @@ describe('Step 3: End-to-End Payment & Accounting Validation Suite', () => {
       transaction: jest.fn((cb) => cb({ save: jest.fn(), create: jest.fn() })),
     };
 
+    const mockSubscriptionsRepo = {
+      findOne: jest.fn(),
+      create: jest.fn().mockImplementation((val) => val),
+      save: jest.fn().mockImplementation((val) => Promise.resolve(val)),
+    };
+
     ordersService = new CashfreeOrdersService(
       mockCashfreeService,
       mockDonationPaymentsService,
@@ -115,6 +121,7 @@ describe('Step 3: End-to-End Payment & Accounting Validation Suite', () => {
       mockDonationPaymentsRepo,
       mockMembershipPaymentsRepo,
       mockTransactionsRepo,
+      mockSubscriptionsRepo as any,
       mockDataSource,
     );
   });

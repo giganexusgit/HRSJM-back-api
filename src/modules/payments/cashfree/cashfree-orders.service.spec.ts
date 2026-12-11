@@ -37,6 +37,11 @@ describe('CashfreeOrdersService', () => {
       save: jest.fn().mockImplementation((val) => Promise.resolve(val)),
       update: jest.fn().mockResolvedValue({ affected: 1 }),
     };
+    const mockSubscriptionsRepo = {
+      findOne: jest.fn(),
+      create: jest.fn().mockImplementation((val) => val),
+      save: jest.fn().mockImplementation((val) => Promise.resolve(val)),
+    };
     mockDataSource = {};
 
     service = new CashfreeOrdersService(
@@ -46,6 +51,7 @@ describe('CashfreeOrdersService', () => {
       mockDonationPaymentsRepo,
       mockMembershipPaymentsRepo,
       mockTransactionsRepo,
+      mockSubscriptionsRepo as any,
       mockDataSource,
     );
   });
