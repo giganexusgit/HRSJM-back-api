@@ -956,6 +956,47 @@ export class AuthService {
   }
 
   /**
+   * Verify user credentials and soft-delete + anonymize their account.
+   */
+  async deleteAccountByCredentials(
+    identifier: string,
+    password: string,
+    ip: string | null = null,
+    userAgent: string | null = null,
+  ): Promise<{ success: boolean; message: string }> {
+    const cleanIdent = (identifier || '').trim();
+    if (!cleanIdent || !password) {
+      throw new BadRequestException({
+        message: 'Email or mobile number and password are required',
+        code: 'MISSING_CREDENTIALS',
+        details: null,
+      });
+    }
+
+    const user = await this.usersService.findByLoginIdentifier(cleanIdent);
+    if (!user || !(await bcrypt.compare(password, user.password_hash))) {
+      throw new UnauthorizedException({
+        message: 'Invalid email/mobile number or password',
+        code: 'INVALID_CREDENTIALS',
+        details: null,
+      });
+    }
+
+    const result = await this.usersService.deleteMyAccount(user.id);
+
+    await this.auditService.record({
+      event: 'AUTH_ACCOUNT_DELETED',
+      actorId: user.id,
+      entityType: 'user',
+      entityId: user.id,
+      ip,
+      userAgent,
+    });
+
+    return result;
+  }
+
+  /**
    * Serve the dedicated responsive Reset Password webpage HTML
    */
   getResetPasswordPageHtml(token?: string): string {

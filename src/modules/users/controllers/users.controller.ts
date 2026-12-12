@@ -42,6 +42,15 @@ export class UsersController {
     private readonly usersService: UsersService,
   ) {}
 
+  /** Declared before ':id' routes so 'me' is never captured as an id. */
+  @Delete('me')
+  @ApiOperation({
+    summary: 'Delete the currently authenticated user account and personal data',
+  })
+  deleteMe(@AuthenticatedUser() user: { sub: string }) {
+    return this.usersService.deleteMyAccount(user.sub);
+  }
+
   /** Declared before ':id' routes so 'me/permissions' is never captured as an id. */
   @Get('me/permissions')
   @ApiOperation({

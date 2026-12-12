@@ -160,4 +160,21 @@ export class AuthController {
     return this.authService.getUserImpact(req.user!.sub);
   }
 
+  @Throttle({ default: { limit: 5, ttl: 60000 } })
+  @Post('delete-account')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Self-service account deletion with credential verification' })
+  deleteAccount(
+    @Req() req: Request,
+    @Body() body: { identifier: string; password: string },
+  ) {
+    const { ip, userAgent } = this.requestContext(req);
+    return this.authService.deleteAccountByCredentials(
+      body.identifier,
+      body.password,
+      ip,
+      userAgent,
+    );
+  }
+
 }
