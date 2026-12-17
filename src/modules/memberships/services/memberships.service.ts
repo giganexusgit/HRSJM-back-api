@@ -21,13 +21,19 @@ import { UsersService } from '../../users/services/users.service';
 import { CreateMembershipDto } from '../dto/create-membership.dto';
 import { UpdateMembershipDto } from '../dto/update-membership.dto';
 import { KitFulfillmentDto } from '../dto/kit-fulfillment.dto';
+import { VerifyMembershipDocumentDto } from '../dto/verify-membership-document.dto';
+import { ResubmitMembershipDocumentDto } from '../dto/resubmit-membership-document.dto';
 import { ListMembershipsDto } from '../dto/list-memberships.dto';
 import { UpdateMembershipStatusDto } from '../dto/update-membership-status.dto';
 import { CommonStatus } from '../../../common/enums/common-status.enum';
 import { MembershipStatus } from '../../../common/enums/membership-status.enum';
 import { AuditService } from '../../audit/services/audit.service';
 import { DocumentsService } from '../../documents/services/documents.service';
-import { DocumentType, RelatedEntityType } from '../../documents/entities/document.entity';
+import {
+  DocumentType,
+  DocumentVerificationStatus,
+  RelatedEntityType,
+} from '../../documents/entities/document.entity';
 import {
   MEMBERSHIP_POSITIONS,
   MEMBERSHIP_POSITIONS_DATA,
@@ -1775,13 +1781,16 @@ export class MembershipsService {
 
     const normalizeDocType = (name: string, fileName: string, path: string): string => {
       const s = `${name} ${fileName} ${path}`.toLowerCase();
+      if (s.includes('signature') || s.includes('sign')) return 'SIGNATURE';
+      if (s.includes('payment') || s.includes('screenshot') || s.includes('receipt') || s.includes('utr') || s.includes('transaction')) return 'PAYMENT_SCREENSHOT';
       if (s.includes('photograph') || s.includes('photo') || s.includes('avatar') || s.includes('profile')) return 'PHOTOGRAPH';
-      if (s.includes('aadhar') || s.includes('aadhaar') || s.includes('identity') || s.includes('id_proof') || s.includes('id-proof') || s.includes('pan') || s.includes('passport')) return 'ID_PROOF';
-      if (s.includes('address') || s.includes('electricity') || s.includes('bill') || s.includes('rent') || s.includes('residence') || s.includes('domicile')) return 'ADDRESS_PROOF';
+      if (s.includes('aadhar') || s.includes('aadhaar') || s.includes('identity') || s.includes('id_proof') || s.includes('id-proof') || s.includes('pan') || s.includes('passport')) return 'AADHAAR_CARD';
+      if (s.includes('address') || s.includes('electricity') || s.includes('bill') || s.includes('rent') || s.includes('residence') || s.includes('domicile')) return 'ELECTRICITY_BILL';
       if (s.includes('qualification') || s.includes('degree') || s.includes('marksheet') || s.includes('certificate') || s.includes('education')) return 'QUALIFICATION';
       return name.toLowerCase().trim();
     };
 
+    const virtualVerifications = (appData.document_verifications as Record<string, any>) || {};
     const seenCategories = new Set<string>();
     const seenPaths = new Set<string>();
     const combined: any[] = [];
@@ -1792,7 +1801,14 @@ export class MembershipsService {
       const pathKey = (d.storage_path || d.file_name || '').toLowerCase().replace(/\\/g, '/').split('/').pop() || '';
       seenCategories.add(cat);
       if (pathKey) seenPaths.add(pathKey);
-      combined.push(d);
+      combined.push({
+        ...d,
+        document_slot: cat,
+        verification_status: d.verification_status || DocumentVerificationStatus.PENDING,
+        rejection_remarks: d.rejection_remarks || null,
+        reviewed_by: d.reviewed_by || null,
+        reviewed_at: d.reviewed_at || null,
+      });
     }
 
     // Only supplement with appDocs if category and filename are not already present
@@ -1806,10 +1822,13 @@ export class MembershipsService {
         seenCategories.add(cat);
         if (pathKey) seenPaths.add(pathKey);
         const normalizedStorage = rawUri.startsWith('uploads/') ? `/${rawUri}` : rawUri;
+        const docId = doc.id || `appdoc-${membership.id}-${cat.toLowerCase()}`;
+        const vState = virtualVerifications[docId] || {};
 
         combined.push({
-          id: doc.id || `appdoc-${membership.id}-${cat.toLowerCase()}`,
+          id: docId,
           document_name: name,
+          document_slot: cat,
           document_type: DocumentType.MEMBERSHIP_DOCUMENT,
           file_name: doc.fileName || doc.file_name || `${name.replace(/[^a-zA-Z0-9]/g, '_')}.pdf`,
           mime_type: doc.mimeType || (normalizedStorage.startsWith('data:image') ? 'image/jpeg' : 'application/pdf'),
@@ -1818,6 +1837,10 @@ export class MembershipsService {
           uri: normalizedStorage,
           user_id: membership.user_id,
           created_at: membership.created_at,
+          verification_status: vState.verification_status || doc.verification_status || DocumentVerificationStatus.PENDING,
+          rejection_remarks: vState.rejection_remarks ?? doc.rejection_remarks ?? null,
+          reviewed_by: vState.reviewed_by ?? null,
+          reviewed_at: vState.reviewed_at ?? null,
         });
       }
     }
@@ -1829,9 +1852,12 @@ export class MembershipsService {
 
     if (avatarCandidate && !seenCategories.has('PHOTOGRAPH')) {
       const normalizedAvatar = avatarCandidate.startsWith('uploads/') ? `/${avatarCandidate}` : avatarCandidate;
+      const avatarId = `avatar-${membership.id}`;
+      const vState = virtualVerifications[avatarId] || {};
       combined.push({
-        id: `avatar-${membership.id}`,
-        document_name: 'Applicant Photograph (Profile Photo)',
+        id: avatarId,
+        document_name: 'Recent Passport Size Photograph',
+        document_slot: 'PHOTOGRAPH',
         document_type: DocumentType.MEMBERSHIP_DOCUMENT,
         file_name: 'applicant_photograph.jpg',
         mime_type: 'image/jpeg',
@@ -1840,12 +1866,147 @@ export class MembershipsService {
         uri: normalizedAvatar,
         user_id: membership.user_id,
         created_at: membership.created_at,
+        verification_status: vState.verification_status || DocumentVerificationStatus.PENDING,
+        rejection_remarks: vState.rejection_remarks ?? null,
+        reviewed_by: vState.reviewed_by ?? null,
+        reviewed_at: vState.reviewed_at ?? null,
       });
     }
 
     return {
       membership_id: id,
       documents: combined,
+    };
+  }
+
+  async verifyDocument(
+    membershipId: string,
+    docId: string,
+    dto: VerifyMembershipDocumentDto,
+    adminUserId: string,
+  ): Promise<{ membership_id: string; document_id: string; verification_status: string; rejection_remarks: string | null }> {
+    const membership = await this.memberships.findOne({ where: { id: membershipId } });
+    if (!membership) {
+      throw new NotFoundException('Membership application not found');
+    }
+
+    if (dto.status === 'REJECTED' && (!dto.rejection_remarks || !dto.rejection_remarks.trim())) {
+      throw new BadRequestException('Rejection remarks are required when rejecting a document.');
+    }
+
+    const remarks = dto.status === 'REJECTED' ? dto.rejection_remarks!.trim() : null;
+    const targetStatus =
+      dto.status === 'APPROVED'
+        ? DocumentVerificationStatus.APPROVED
+        : DocumentVerificationStatus.REJECTED;
+
+    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(docId);
+    if (isUuid) {
+      const updated = await this.documentsService.updateVerificationStatus(
+        docId,
+        targetStatus,
+        remarks,
+        adminUserId,
+      );
+      return {
+        membership_id: membershipId,
+        document_id: updated.id,
+        verification_status: updated.verification_status,
+        rejection_remarks: updated.rejection_remarks,
+      };
+    }
+
+    // Legacy virtual document (appdoc- / avatar-): store verification state in application_data.document_verifications
+    const appData = ((membership.application_data as Record<string, any>) || {});
+    const verifications = (appData.document_verifications as Record<string, any>) || {};
+    verifications[docId] = {
+      verification_status: targetStatus,
+      rejection_remarks: remarks,
+      reviewed_by: adminUserId,
+      reviewed_at: new Date().toISOString(),
+    };
+    membership.application_data = {
+      ...appData,
+      document_verifications: verifications,
+    };
+    await this.memberships.save(membership);
+
+    return {
+      membership_id: membershipId,
+      document_id: docId,
+      verification_status: targetStatus,
+      rejection_remarks: remarks,
+    };
+  }
+
+  async resubmitDocument(
+    membershipId: string,
+    docId: string,
+    dto: ResubmitMembershipDocumentDto,
+    actingUserId: string,
+    isAdmin = false,
+  ): Promise<{ membership_id: string; document: unknown }> {
+    const membership = await this.getById(membershipId, actingUserId, isAdmin);
+
+    const allowedExt = /\.(pdf|jpg|jpeg|png|webp)$/i;
+    const allowedMime = ['application/pdf', 'image/jpeg', 'image/jpg', 'image/png', 'image/webp'];
+    if (
+      (dto.mime_type && !allowedMime.includes(dto.mime_type.toLowerCase())) &&
+      !allowedExt.test(dto.file_name || '')
+    ) {
+      throw new BadRequestException('Only PDF, JPG, and PNG documents are supported.');
+    }
+
+    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(docId);
+    let docTitle = dto.document_name || 'Membership Document';
+
+    if (isUuid) {
+      try {
+        const existingDoc = await this.documentsService.getById(docId, actingUserId, isAdmin);
+        docTitle = dto.document_name || existingDoc.document_name;
+        await this.documentsService.archive(docId, actingUserId, isAdmin);
+      } catch {
+        // Ignore if already archived
+      }
+    } else {
+      // Clear virtual verification entry so resubmitted document starts as PENDING
+      const appData = ((membership.application_data as Record<string, any>) || {});
+      if (appData.document_verifications && appData.document_verifications[docId]) {
+        delete appData.document_verifications[docId];
+        membership.application_data = { ...appData };
+        await this.memberships.save(membership);
+      }
+    }
+
+    const userNumber =
+      'USER' +
+      (membership.user_id.replace(/\D/g, '').slice(-4) ||
+        membership.user_id.slice(0, 8).toUpperCase());
+    const appNumber =
+      membership.membership_number || `APP-${membership.id.slice(0, 8).toUpperCase()}`;
+
+    const savedDoc = await this.documentsService.saveDocumentToApplicationFolder({
+      userId: membership.user_id,
+      applicationNumber: appNumber,
+      userNumber,
+      documentName: docTitle,
+      documentType: DocumentType.MEMBERSHIP_DOCUMENT,
+      relatedEntityType: RelatedEntityType.MEMBERSHIP,
+      relatedEntityId: membership.id,
+      fileName: dto.file_name,
+      dataUriOrBuffer: dto.file_uri,
+      actingUserId,
+    });
+
+    return {
+      membership_id: membershipId,
+      document: savedDoc ?? {
+        id: docId,
+        document_name: docTitle,
+        file_name: dto.file_name,
+        verification_status: DocumentVerificationStatus.PENDING,
+        rejection_remarks: null,
+      },
     };
   }
 

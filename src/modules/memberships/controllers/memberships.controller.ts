@@ -28,6 +28,8 @@ import { UpdateMembershipStatusDto } from '../dto/update-membership-status.dto';
 import { AssignMembershipPositionDto } from '../dto/assign-membership-position.dto';
 import { AdminResetPasswordDto } from '../dto/admin-reset-password.dto';
 import { KitFulfillmentDto } from '../dto/kit-fulfillment.dto';
+import { VerifyMembershipDocumentDto } from '../dto/verify-membership-document.dto';
+import { ResubmitMembershipDocumentDto } from '../dto/resubmit-membership-document.dto';
 import { OptionalJwtAuthGuard } from '../../../common/guards/optional-jwt-auth.guard';
 
 @ApiTags('memberships')
@@ -203,6 +205,33 @@ export class MembershipsController {
   ) {
     const isAdmin = req.user?.roles?.includes('ADMIN') ?? false;
     return this.membershipsService.getDocuments(id, user.sub, isAdmin);
+  }
+
+  @Patch('memberships/:id/documents/:docId/verify')
+  @UseGuards(JwtAuthGuard, PermissionsGuard)
+  @RequirePermissions('membership.manage_status')
+  @ApiOperation({ summary: 'Approve or reject an individual membership document (admin)' })
+  verifyDocument(
+    @Param('id') id: string,
+    @Param('docId') docId: string,
+    @Body() dto: VerifyMembershipDocumentDto,
+    @AuthenticatedUser() user: { sub: string },
+  ) {
+    return this.membershipsService.verifyDocument(id, docId, dto, user.sub);
+  }
+
+  @Post('memberships/:id/documents/:docId/resubmit')
+  @UseGuards(JwtAuthGuard)
+  @ApiOperation({ summary: 'Replace / resubmit a membership document (owner or admin)' })
+  resubmitDocument(
+    @Param('id') id: string,
+    @Param('docId') docId: string,
+    @Body() dto: ResubmitMembershipDocumentDto,
+    @AuthenticatedUser() user: { sub: string },
+    @Req() req: AuthenticatedRequest,
+  ) {
+    const isAdmin = req.user?.roles?.includes('ADMIN') ?? false;
+    return this.membershipsService.resubmitDocument(id, docId, dto, user.sub, isAdmin);
   }
 
   @Get('memberships/:id/payment-history')

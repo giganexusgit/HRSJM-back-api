@@ -12,7 +12,12 @@ import { randomUUID } from 'crypto';
 import { mkdir, writeFile } from 'fs/promises';
 import * as path from 'path';
 import { In, Repository } from 'typeorm';
-import { DocumentEntity, DocumentType, RelatedEntityType } from '../entities/document.entity';
+import {
+  DocumentEntity,
+  DocumentType,
+  DocumentVerificationStatus,
+  RelatedEntityType,
+} from '../entities/document.entity';
 import { UploadDocumentDto } from '../dto/upload-document.dto';
 import { ListDocumentsDto } from '../dto/list-documents.dto';
 import { AuditService } from '../../audit/services/audit.service';
@@ -430,6 +435,45 @@ export class DocumentsService {
       entityType: 'documents',
       entityId: saved.id,
       metadata: { fileName: saved.file_name },
+    });
+
+    return saved;
+  }
+
+  async updateVerificationStatus(
+    id: string,
+    status: DocumentVerificationStatus,
+    rejectionRemarks: string | null,
+    adminUserId: string,
+  ): Promise<DocumentEntity> {
+    const document = await this.documents.findOne({
+      where: { id, is_archived: false },
+    });
+    if (!document) {
+      throw new NotFoundException('Document not found');
+    }
+    if (status === DocumentVerificationStatus.REJECTED && (!rejectionRemarks || !rejectionRemarks.trim())) {
+      throw new BadRequestException('Rejection remarks are required when rejecting a document.');
+    }
+
+    document.verification_status = status;
+    document.rejection_remarks =
+      status === DocumentVerificationStatus.REJECTED ? rejectionRemarks!.trim() : null;
+    document.reviewed_by = adminUserId;
+    document.reviewed_at = new Date();
+    document.updated_by = adminUserId;
+
+    const saved = await this.documents.save(document);
+
+    await this.audit.record({
+      event: `document.verification_${status.toLowerCase()}`,
+      actorId: adminUserId,
+      entityType: 'documents',
+      entityId: saved.id,
+      metadata: {
+        status,
+        rejection_remarks: saved.rejection_remarks,
+      },
     });
 
     return saved;
