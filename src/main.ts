@@ -114,9 +114,14 @@ async function bootstrap() {
     const lowerRel = directRelPath.toLowerCase();
     const isSensitiveDoc =
       lowerRel.includes('aadhaar') ||
+      lowerRel.includes('aadhar') ||
       lowerRel.includes('handwritten') ||
       lowerRel.includes('id_proof') ||
-      lowerRel.includes('id-proof');
+      lowerRel.includes('id-proof') ||
+      lowerRel.includes('signature') ||
+      lowerRel.includes('electricity') ||
+      lowerRel.includes('payment_screenshot') ||
+      lowerRel.includes('payment-screenshot');
 
     if (isSensitiveDoc && !req.headers.authorization) {
       return res.status(401).json({

@@ -46,6 +46,7 @@ describe('CashfreeOrdersService', () => {
       mockDonationPaymentsRepo,
       mockMembershipPaymentsRepo,
       mockTransactionsRepo,
+      {} as any,
       mockDataSource,
     );
   });

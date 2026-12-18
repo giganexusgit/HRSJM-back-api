@@ -115,6 +115,7 @@ describe('Step 3: End-to-End Payment & Accounting Validation Suite', () => {
       mockDonationPaymentsRepo,
       mockMembershipPaymentsRepo,
       mockTransactionsRepo,
+      {} as any,
       mockDataSource,
     );
   });

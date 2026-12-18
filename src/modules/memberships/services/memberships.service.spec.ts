@@ -13,6 +13,7 @@ describe('MembershipsService', () => {
   let membershipsRepo: Record<string, jest.Mock>;
   let categoriesRepo: Record<string, jest.Mock>;
   let audit: Record<string, jest.Mock>;
+  let documentsService: Record<string, jest.Mock>;
   let qb: Record<string, jest.Mock>;
   let mockRepo: Record<string, jest.Mock>;
   let dataSource: Record<string, jest.Mock>;
@@ -56,8 +57,14 @@ describe('MembershipsService', () => {
       find: jest.fn().mockResolvedValue([]),
     };
 
-    const documentsService = {
+    documentsService = {
       findByRelatedEntity: jest.fn().mockResolvedValue([]),
+      saveDocumentToApplicationFolder: jest.fn(async (params: any) => ({
+        id: `doc-${params.fileName}`,
+        storage_path: `uploads/${params.fileName}`,
+        file_size: 1234,
+        created_at: new Date('2026-12-18T00:00:00Z'),
+      })),
     };
 
     const usersService = {
@@ -120,11 +127,19 @@ describe('MembershipsService', () => {
   });
 
   describe('apply', () => {
+    const getValidFiveDocuments = () => [
+      { id: 'photograph', type: 'PHOTOGRAPH', title: 'Recent Passport Size Photograph', fileName: 'passport.jpg', uri: 'data:image/jpeg;base64,/9j/4AAQSkZJRg==' },
+      { id: 'aadhaar-card', type: 'AADHAAR_CARD', title: 'Full Aadhaar Card (Front & Back)', fileName: 'aadhaar.pdf', uri: 'data:application/pdf;base64,JVBERi0xLjQ=' },
+      { id: 'signature', type: 'SIGNATURE', title: 'Applicant Signature (Image)', fileName: 'sign.png', uri: 'data:image/png;base64,iVBORw0KGgo=' },
+      { id: 'electricity-bill', type: 'ELECTRICITY_BILL', title: 'Current Electricity Bill', fileName: 'bill.pdf', uri: 'data:application/pdf;base64,JVBERi0xLjQ=' },
+      { id: 'payment-screenshot', type: 'PAYMENT_SCREENSHOT', title: 'Membership Fee Payment Screenshot', fileName: 'pay.jpg', uri: 'data:image/jpeg;base64,/9j/4AAQSkZJRg==' },
+    ];
+
     it('creates membership application in PENDING status', async () => {
       categoriesRepo.findOne.mockResolvedValue(activeCategory);
 
       const result = await service.apply(
-        { category_id: 'cat-1', application_data: { city: 'Mumbai' } },
+        { category_id: 'cat-1', application_data: { city: 'Mumbai', documents: getValidFiveDocuments() } },
         'user-1',
       );
 
@@ -139,6 +154,52 @@ describe('MembershipsService', () => {
       expect(result.id).toBe('mem-1');
       expect(audit.record).toHaveBeenCalledWith(
         expect.objectContaining({ event: 'membership.applied' }),
+      );
+    });
+
+    it('rejects application when no documents are uploaded', async () => {
+      categoriesRepo.findOne.mockResolvedValue(activeCategory);
+
+      await expect(
+        service.apply({ category_id: 'cat-1', application_data: { city: 'Mumbai' } }, 'user-1'),
+      ).rejects.toThrow(BadRequestException);
+    });
+
+    it.each([
+      ['PHOTOGRAPH', 'Recent Passport Size Photograph'],
+      ['AADHAAR_CARD', 'Full Aadhaar Card (Front & Back)'],
+      ['SIGNATURE', 'Applicant Signature'],
+      ['ELECTRICITY_BILL', 'Current Electricity Bill (Address Proof)'],
+      ['PAYMENT_SCREENSHOT', 'Membership Fee Payment Screenshot'],
+    ])('rejects application when %s is missing', async (slotToOmit, expectedLabel) => {
+      categoriesRepo.findOne.mockResolvedValue(activeCategory);
+      const partialDocs = getValidFiveDocuments().filter((d) => d.type !== slotToOmit);
+
+      await expect(
+        service.apply(
+          { category_id: 'cat-1', application_data: { city: 'Mumbai', documents: partialDocs } },
+          'user-1',
+        ),
+      ).rejects.toThrow(expectedLabel);
+    });
+
+    it('saves Step 3 photograph independently without overwriting by Step 1 avatar', async () => {
+      categoriesRepo.findOne.mockResolvedValue(activeCategory);
+      documentsService.saveDocumentToApplicationFolder.mockClear();
+
+      await service.apply(
+        {
+          category_id: 'cat-1',
+          avatar: 'data:image/jpeg;base64,/9j/4AAQSkZJRg==',
+          application_data: { city: 'Mumbai', documents: getValidFiveDocuments() },
+        },
+        'user-1',
+      );
+
+      // 1 call for Step 1 avatar + 5 calls for each Step 3 mandatory document = 6 total
+      expect(documentsService.saveDocumentToApplicationFolder).toHaveBeenCalledTimes(6);
+      expect(documentsService.saveDocumentToApplicationFolder).toHaveBeenCalledWith(
+        expect.objectContaining({ fileName: 'passport.jpg', documentName: 'Recent Passport Size Photograph' }),
       );
     });
 
@@ -169,7 +230,10 @@ describe('MembershipsService', () => {
         status: MembershipStatus.PENDING,
       });
 
-      const res = await service.apply({ category_id: 'cat-1' }, 'user-1');
+      const res = await service.apply(
+        { category_id: 'cat-1', application_data: { documents: getValidFiveDocuments() } },
+        'user-1',
+      );
       expect(res.status).toBe(MembershipStatus.PENDING);
       expect(membershipsRepo.save).toHaveBeenCalled();
     });
@@ -180,7 +244,7 @@ describe('MembershipsService', () => {
       membershipsRepo.findOne.mockResolvedValue(null);
 
       const result = await service.apply(
-        { category_id: 'cat-1', application_data: { city: 'Delhi' } },
+        { category_id: 'cat-1', application_data: { city: 'Delhi', documents: getValidFiveDocuments() } },
         'user-1',
       );
 

@@ -147,6 +147,46 @@ export class MembershipsService {
     const isPaidInitial = inputAppData.payment_status === 'SUCCESS' || inputAppData.payment_completed === true;
     let shouldBeActive = Boolean(isAdmin && isPaidInitial);
     const rawDocs = (inputAppData.documents as any[]) || [];
+
+    // Enforce 5 mandatory documents for applicant submissions (unless admin-created)
+    if (!isAdmin) {
+      const classifyDocSlot = (d: any): string => {
+        const s = `${d?.type || ''} ${d?.id || ''} ${d?.title || ''} ${d?.name || ''} ${d?.fileName || ''}`.toLowerCase();
+        if (s.includes('signature') || s.includes('sign')) return 'SIGNATURE';
+        if (s.includes('payment') || s.includes('screenshot') || s.includes('receipt') || s.includes('utr')) return 'PAYMENT_SCREENSHOT';
+        if (s.includes('photograph') || s.includes('photo') || s.includes('avatar') || s.includes('profile')) return 'PHOTOGRAPH';
+        if (s.includes('aadhar') || s.includes('aadhaar') || s.includes('identity') || s.includes('id_proof') || s.includes('id-proof')) return 'AADHAAR_CARD';
+        if (s.includes('address') || s.includes('electricity') || s.includes('bill')) return 'ELECTRICITY_BILL';
+        return '';
+      };
+
+      const providedSlots = new Set<string>();
+      for (const d of rawDocs) {
+        const hasContent = Boolean(d?.uri || d?.fileUri || d?.url || d?.storage_path);
+        const slot = classifyDocSlot(d);
+        if (slot && hasContent) providedSlots.add(slot);
+      }
+
+      const requiredSlots: Array<{ key: string; label: string }> = [
+        { key: 'PHOTOGRAPH', label: 'Recent Passport Size Photograph' },
+        { key: 'AADHAAR_CARD', label: 'Full Aadhaar Card (Front & Back)' },
+        { key: 'SIGNATURE', label: 'Applicant Signature' },
+        { key: 'ELECTRICITY_BILL', label: 'Current Electricity Bill (Address Proof)' },
+        { key: 'PAYMENT_SCREENSHOT', label: 'Membership Fee Payment Screenshot' },
+      ];
+
+      const missingLabels = requiredSlots
+        .filter((r) => !providedSlots.has(r.key))
+        .map((r) => r.label);
+
+      if (missingLabels.length > 0) {
+        throw new BadRequestException({
+          message: `Missing mandatory documents: ${missingLabels.join(', ')}`,
+          code: 'MISSING_MANDATORY_DOCUMENTS',
+          details: { missing: missingLabels },
+        });
+      }
+    }
     const photoDoc = Array.isArray(rawDocs)
       ? rawDocs.find((d: any) =>
           ['photograph', 'photo', 'profile'].some((k) =>
@@ -506,13 +546,6 @@ export class MembershipsService {
 
     if (Array.isArray((appData as any)?.documents)) {
       for (const doc of (appData as any).documents) {
-        const isPhoto = doc.id === 'photograph' || doc.type === 'PHOTOGRAPH' || (typeof doc.title === 'string' && doc.title.toLowerCase().includes('photograph'));
-        if (isPhoto && savedAvatar) {
-          doc.uri = `/${savedAvatar.storage_path.replace(/\\/g, '/')}`;
-          doc.storage_path = savedAvatar.storage_path;
-          continue;
-        }
-
         const docUri = doc.uri || doc.fileUri;
         if (docUri && typeof docUri === 'string' && docUri.startsWith('data:')) {
           try {
@@ -531,6 +564,8 @@ export class MembershipsService {
             if (savedDoc) {
               doc.uri = `/${savedDoc.storage_path.replace(/\\/g, '/')}`;
               doc.storage_path = savedDoc.storage_path;
+              doc.fileSize = savedDoc.file_size;
+              doc.submittedAt = savedDoc.created_at;
             }
           } catch (docErr: any) {
             console.warn(`[MembershipsService] Could not save document ${doc.title}: ${docErr?.message}`);
