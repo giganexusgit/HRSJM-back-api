@@ -153,4 +153,9 @@ export class CreateEventDto {
   @IsOptional()
   @MaxLength(500)
   donationMessage?: string;
+
+  @ApiPropertyOptional({ description: 'Whether public comments are enabled for this event', default: false })
+  @IsBoolean()
+  @IsOptional()
+  comments_enabled?: boolean;
 }

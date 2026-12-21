@@ -89,4 +89,7 @@ export class EventEntity extends BaseEntity {
 
   @Column({ type: 'varchar', length: 500, nullable: true, name: 'donation_message' })
   donation_message: string | null;
+
+  @Column({ type: 'boolean', default: false, name: 'comments_enabled' })
+  comments_enabled: boolean;
 }

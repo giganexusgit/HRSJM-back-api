@@ -65,4 +65,7 @@ export class NewsEntity extends BaseEntity {
 
   @Column({ type: 'boolean', default: true })
   allow_comments: boolean;
+
+  @Column({ type: 'boolean', default: false, name: 'comments_enabled' })
+  comments_enabled: boolean;
 }

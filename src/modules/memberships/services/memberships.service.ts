@@ -82,7 +82,7 @@ export class MembershipsService {
     private readonly notifications: NotificationsService,
     private readonly mailService: MailService,
     private readonly dataSource: DataSource,
-  ) {}
+  ) { }
 
   async apply(
     dto: CreateMembershipDto,
@@ -121,7 +121,7 @@ export class MembershipsService {
       try {
         const actingUser = await this.usersService.findById(actingUserId);
         rawDob = actingUser?.dob;
-      } catch {}
+      } catch { }
     }
     const ageCheck = validateAgeEligibility(rawDob);
     if (!ageCheck.isValid) {
@@ -144,35 +144,122 @@ export class MembershipsService {
 
     const inputPersonal = (dto.personal_details as any) || {};
     const inputAppData = (dto.application_data as any) || {};
+
+    // Enforce District-Level Only validation for district_only flow or when jurisdiction/designation is specified
+    if (!isAdmin) {
+      const DISTRICT_LEVEL_DESIGNATIONS = [
+        'District President',
+        'District Vice President',
+        'District General Secretary',
+        'District Secretary',
+        'District Joint Secretary',
+        'District Treasurer',
+        'District Executive Member',
+        'District Coordinator',
+      ];
+      const reqJurisdiction = String(inputAppData.jurisdiction_level || inputPersonal.jurisdiction_level || '').trim();
+      if (reqJurisdiction && reqJurisdiction.toLowerCase() !== 'district level council') {
+        throw new BadRequestException({
+          message: 'Only District Level Council appointments are permitted in this application.',
+          code: 'DISTRICT_LEVEL_ONLY',
+        });
+      }
+      const reqDesignation = String(inputAppData.designation || inputPersonal.designation || '').trim();
+      if (
+        reqDesignation &&
+        !DISTRICT_LEVEL_DESIGNATIONS.some((d) => d.toLowerCase() === reqDesignation.toLowerCase())
+      ) {
+        throw new BadRequestException({
+          message: 'Only approved district-level designations are permitted.',
+          code: 'INVALID_DISTRICT_DESIGNATION',
+        });
+      }
+      if (
+        inputAppData.application_flow === 'district_only' &&
+        inputAppData.package_name &&
+        /\b(national|state)\b/i.test(String(inputAppData.package_name))
+      ) {
+        throw new BadRequestException({
+          message: 'National and State-level posts are not permitted in district-level applications.',
+          code: 'DISTRICT_LEVEL_ONLY',
+        });
+      }
+    }
     const isPaidInitial = inputAppData.payment_status === 'SUCCESS' || inputAppData.payment_completed === true;
     let shouldBeActive = Boolean(isAdmin && isPaidInitial);
     const rawDocs = (inputAppData.documents as any[]) || [];
 
-    // Enforce 5 mandatory documents for applicant submissions (unless admin-created)
-    if (!isAdmin) {
-      const classifyDocSlot = (d: any): string => {
-        const s = `${d?.type || ''} ${d?.id || ''} ${d?.title || ''} ${d?.name || ''} ${d?.fileName || ''}`.toLowerCase();
-        if (s.includes('signature') || s.includes('sign')) return 'SIGNATURE';
-        if (s.includes('payment') || s.includes('screenshot') || s.includes('receipt') || s.includes('utr')) return 'PAYMENT_SCREENSHOT';
-        if (s.includes('photograph') || s.includes('photo') || s.includes('avatar') || s.includes('profile')) return 'PHOTOGRAPH';
-        if (s.includes('aadhar') || s.includes('aadhaar') || s.includes('identity') || s.includes('id_proof') || s.includes('id-proof')) return 'AADHAAR_CARD';
-        if (s.includes('address') || s.includes('electricity') || s.includes('bill')) return 'ELECTRICITY_BILL';
-        return '';
-      };
+    // Enforce 4 mandatory documents + format/size validation for applicant submissions (unless admin-created)
+    const classifyDocSlot = (d: any): string => {
+      const s = `${d?.type || ''} ${d?.id || ''} ${d?.title || ''} ${d?.name || ''} ${d?.fileName || ''}`.toLowerCase();
+      if (s.includes('signature') || s.includes('sign')) return 'SIGNATURE';
+      if (s.includes('qualification') || s.includes('education') || s.includes('marksheet') || s.includes('degree') || s.includes('school')) return 'QUALIFICATION';
+      if (s.includes('photograph') || s.includes('photo') || s.includes('avatar') || s.includes('profile')) return 'PHOTOGRAPH';
+      if (s.includes('aadhar') || s.includes('aadhaar') || s.includes('identity') || s.includes('id_proof') || s.includes('id-proof')) return 'AADHAAR_CARD';
+      return '';
+    };
 
+    if (!isAdmin) {
       const providedSlots = new Set<string>();
       for (const d of rawDocs) {
         const hasContent = Boolean(d?.uri || d?.fileUri || d?.url || d?.storage_path);
         const slot = classifyDocSlot(d);
-        if (slot && hasContent) providedSlots.add(slot);
+        if (slot && hasContent) {
+          providedSlots.add(slot);
+
+          // Validate extension, MIME type, and file size
+          const fileName = String(d?.fileName || d?.file_name || d?.name || '');
+          const uri = String(d?.uri || d?.fileUri || '');
+          const isPhoto = slot === 'PHOTOGRAPH';
+          const maxBytes = (slot === 'PHOTOGRAPH' || slot === 'SIGNATURE') ? 2 * 1024 * 1024 : 5 * 1024 * 1024;
+          const maxLabel = (slot === 'PHOTOGRAPH' || slot === 'SIGNATURE') ? '2 MB' : '5 MB';
+
+          if (fileName) {
+            const extOk = isPhoto
+              ? /\.(jpg|jpeg|png)$/i.test(fileName)
+              : /\.(jpg|jpeg|png|pdf)$/i.test(fileName);
+            if (!extOk) {
+              throw new BadRequestException({
+                message: `Invalid file extension for ${d?.title || slot}. Allowed: ${isPhoto ? 'JPG, JPEG, PNG' : 'JPG, JPEG, PNG, PDF'}.`,
+                code: 'INVALID_FILE_EXTENSION',
+              });
+            }
+          }
+
+          if (uri.startsWith('data:')) {
+            const match = uri.match(/^data:([a-zA-Z0-9]+\/[a-zA-Z0-9-.+]+);base64,(.+)$/);
+            if (!match) {
+              throw new BadRequestException({
+                message: `Invalid encoded file data for ${d?.title || slot}.`,
+                code: 'INVALID_FILE_DATA',
+              });
+            }
+            const mime = match[1].toLowerCase();
+            const allowedMimes = isPhoto
+              ? ['image/jpeg', 'image/jpg', 'image/png']
+              : ['image/jpeg', 'image/jpg', 'image/png', 'application/pdf'];
+            if (!allowedMimes.includes(mime)) {
+              throw new BadRequestException({
+                message: `Invalid MIME type (${mime}) for ${d?.title || slot}.`,
+                code: 'INVALID_MIME_TYPE',
+              });
+            }
+            const decodedBytes = Math.floor((match[2].length * 3) / 4);
+            if (decodedBytes > maxBytes) {
+              throw new BadRequestException({
+                message: `${d?.title || slot} exceeds maximum size of ${maxLabel}.`,
+                code: 'FILE_TOO_LARGE',
+              });
+            }
+          }
+        }
       }
 
       const requiredSlots: Array<{ key: string; label: string }> = [
-        { key: 'PHOTOGRAPH', label: 'Recent Passport Size Photograph' },
-        { key: 'AADHAAR_CARD', label: 'Full Aadhaar Card (Front & Back)' },
+        { key: 'PHOTOGRAPH', label: 'Passport Size Photograph' },
         { key: 'SIGNATURE', label: 'Applicant Signature' },
-        { key: 'ELECTRICITY_BILL', label: 'Current Electricity Bill (Address Proof)' },
-        { key: 'PAYMENT_SCREENSHOT', label: 'Membership Fee Payment Screenshot' },
+        { key: 'AADHAAR_CARD', label: 'Full Aadhaar Card' },
+        { key: 'QUALIFICATION', label: 'Education Proof' },
       ];
 
       const missingLabels = requiredSlots
@@ -187,12 +274,28 @@ export class MembershipsService {
         });
       }
     }
+
+    // Mask raw Aadhaar numbers if provided so full Aadhaar numbers are never stored in plaintext
+    const maskAadhaar = (val: unknown): string | undefined => {
+      if (typeof val !== 'string') return undefined;
+      const digits = val.replace(/\D/g, '');
+      if (digits.length === 12) {
+        return `XXXX-XXXX-${digits.slice(-4)}`;
+      }
+      return val;
+    };
+    if (inputAppData.aadhaarNumber) {
+      inputAppData.aadhaarNumber = maskAadhaar(inputAppData.aadhaarNumber);
+    }
+    if (inputPersonal.aadhaar_number) {
+      inputPersonal.aadhaar_number = maskAadhaar(inputPersonal.aadhaar_number);
+    }
     const photoDoc = Array.isArray(rawDocs)
       ? rawDocs.find((d: any) =>
-          ['photograph', 'photo', 'profile'].some((k) =>
-            (d.type || d.title || d.fileName || d.name || '').toLowerCase().includes(k),
-          ),
-        )
+        ['photograph', 'photo', 'profile'].some((k) =>
+          (d.type || d.title || d.fileName || d.name || '').toLowerCase().includes(k),
+        ),
+      )
       : undefined;
 
     const resolvedAvatar =
@@ -419,7 +522,7 @@ export class MembershipsService {
         existingActiveOrPending.expiry_date = expiry;
         try {
           await this.usersService.assignMemberRole(targetUserId);
-        } catch {}
+        } catch { }
       } else {
         existingActiveOrPending.approval_date = null;
       }
@@ -503,19 +606,69 @@ export class MembershipsService {
 
     const saved = await this.memberships.save(membership);
 
-    // Save all application documents and avatar into the dedicated application folder
+    // Save all application documents into the dedicated application folder (preventing duplicate slots)
     const userNumber = 'USER' + (targetUserId.replace(/\D/g, '').slice(-4) || targetUserId.slice(0, 8).toUpperCase());
     const appNumber = saved.membership_number || initialNumber;
 
-    let savedAvatar: any = null;
+    const savedSlots = new Set<string>();
+    const dedupedDocs: any[] = [];
+
+    if (Array.isArray((appData as any)?.documents)) {
+      for (const doc of (appData as any).documents) {
+        const slot = classifyDocSlot(doc) || String(doc.id || doc.type || doc.title || '').toUpperCase();
+        if (slot && savedSlots.has(slot)) {
+          continue; // Prevent duplicate uploads for the same document slot
+        }
+        const docUri = doc.uri || doc.fileUri;
+        if (docUri && typeof docUri === 'string' && docUri.startsWith('data:')) {
+          try {
+            const savedDoc = await this.documentsService.saveDocumentToApplicationFolder({
+              userId: targetUserId,
+              applicationNumber: appNumber,
+              userNumber,
+              documentName: doc.title || doc.name || 'Membership Document',
+              documentType: DocumentType.MEMBERSHIP_DOCUMENT,
+              relatedEntityType: RelatedEntityType.MEMBERSHIP,
+              relatedEntityId: saved.id,
+              fileName: doc.fileName || `${doc.id || 'doc'}.jpg`,
+              dataUriOrBuffer: docUri,
+              actingUserId: actingUserId || targetUserId,
+            });
+            if (savedDoc) {
+              if (slot) savedSlots.add(slot);
+              doc.id = savedDoc.id;
+              doc.uri = `/${savedDoc.storage_path.replace(/\\/g, '/')}`;
+              doc.storage_path = savedDoc.storage_path;
+              doc.fileSize = savedDoc.file_size;
+              doc.submittedAt = savedDoc.created_at;
+              if (slot === 'PHOTOGRAPH') {
+                if (appData) {
+                  (appData as any).avatar = doc.uri;
+                  (appData as any).avatarUrl = doc.uri;
+                }
+                try {
+                  await this.dataSource.getRepository(UserEntity).update(targetUserId, { avatar: doc.uri });
+                } catch { }
+              }
+            }
+          } catch (docErr: any) {
+            console.warn(`[MembershipsService] Could not save document ${doc.title}: ${docErr?.message}`);
+          }
+        }
+        dedupedDocs.push(doc);
+      }
+      (appData as any).documents = dedupedDocs;
+    }
+
+    // Only save separate avatar file if no PHOTOGRAPH document was already saved
     const avatarCandidate = dto.avatar || (dto.personal_details as any)?.avatar || (appData as any)?.avatar || (appData as any)?.avatarUrl;
-    if (avatarCandidate && typeof avatarCandidate === 'string' && avatarCandidate.startsWith('data:')) {
+    if (!savedSlots.has('PHOTOGRAPH') && avatarCandidate && typeof avatarCandidate === 'string' && avatarCandidate.startsWith('data:')) {
       try {
-        savedAvatar = await this.documentsService.saveDocumentToApplicationFolder({
+        const savedAvatar = await this.documentsService.saveDocumentToApplicationFolder({
           userId: targetUserId,
           applicationNumber: appNumber,
           userNumber,
-          documentName: 'Applicant Photograph (Profile Photo)',
+          documentName: 'Passport Size Photograph',
           documentType: DocumentType.MEMBERSHIP_DOCUMENT,
           relatedEntityType: RelatedEntityType.MEMBERSHIP,
           relatedEntityId: saved.id,
@@ -541,36 +694,6 @@ export class MembershipsService {
         }
       } catch (avErr: any) {
         console.warn(`[MembershipsService] Could not save avatar file: ${avErr?.message}`);
-      }
-    }
-
-    if (Array.isArray((appData as any)?.documents)) {
-      for (const doc of (appData as any).documents) {
-        const docUri = doc.uri || doc.fileUri;
-        if (docUri && typeof docUri === 'string' && docUri.startsWith('data:')) {
-          try {
-            const savedDoc = await this.documentsService.saveDocumentToApplicationFolder({
-              userId: targetUserId,
-              applicationNumber: appNumber,
-              userNumber,
-              documentName: doc.title || doc.name || 'Membership Document',
-              documentType: DocumentType.MEMBERSHIP_DOCUMENT,
-              relatedEntityType: RelatedEntityType.MEMBERSHIP,
-              relatedEntityId: saved.id,
-              fileName: doc.fileName || `${doc.id || 'doc'}.jpg`,
-              dataUriOrBuffer: docUri,
-              actingUserId: actingUserId || targetUserId,
-            });
-            if (savedDoc) {
-              doc.uri = `/${savedDoc.storage_path.replace(/\\/g, '/')}`;
-              doc.storage_path = savedDoc.storage_path;
-              doc.fileSize = savedDoc.file_size;
-              doc.submittedAt = savedDoc.created_at;
-            }
-          } catch (docErr: any) {
-            console.warn(`[MembershipsService] Could not save document ${doc.title}: ${docErr?.message}`);
-          }
-        }
       }
     }
 
@@ -1154,9 +1277,9 @@ export class MembershipsService {
 
     const payment = (this.payments && typeof this.payments.findOne === 'function')
       ? await this.payments.findOne({
-          where: [{ membership_id: id }, ...(membership.user_id ? [{ user_id: membership.user_id }] : [])],
-          order: { created_at: 'DESC' },
-        })
+        where: [{ membership_id: id }, ...(membership.user_id ? [{ user_id: membership.user_id }] : [])],
+        order: { created_at: 'DESC' },
+      })
       : null;
 
     const enriched = this.enrichMembershipPaymentDetails(membership, payment);
@@ -2152,7 +2275,7 @@ export class MembershipsService {
         if (typeof appData === 'string') {
           try {
             appData = JSON.parse(appData);
-          } catch {}
+          } catch { }
         }
         const appVal = appData?.application_id || appData?.applicationId || appData?.membership_number;
         if (appVal && typeof appVal === 'string' && appVal.startsWith('HRSJM-') && !appVal.startsWith('HRSJM-SEK')) {
@@ -2438,7 +2561,7 @@ export class MembershipsService {
           payment_status: RenewalPaymentStatus.SUCCESS,
         },
       });
-    } catch {}
+    } catch { }
 
     const renewalSequence = pastRenewalsCount + 1;
     const renewalFee = renewalSequence === 1 ? 500 : renewalSequence === 2 ? 400 : 300;
@@ -2450,7 +2573,7 @@ export class MembershipsService {
       try {
         membership.referral_code = await this.generateUniqueReferralCode();
         await this.memberships.save(membership);
-      } catch {}
+      } catch { }
     }
 
     const rawMemberName = membership.user?.full_name || 'Registered Member';

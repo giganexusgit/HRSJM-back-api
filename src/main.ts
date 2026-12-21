@@ -110,7 +110,7 @@ async function bootstrap() {
       });
     }
 
-    // Protect sensitive citizen verification documents (Aadhaar, handwritten complaint copies, ID proofs)
+    // Protect sensitive citizen verification documents (Aadhaar, signatures, education proofs, handwritten complaint copies, ID proofs)
     const lowerRel = directRelPath.toLowerCase();
     const isSensitiveDoc =
       lowerRel.includes('aadhaar') ||
@@ -119,6 +119,10 @@ async function bootstrap() {
       lowerRel.includes('id_proof') ||
       lowerRel.includes('id-proof') ||
       lowerRel.includes('signature') ||
+      lowerRel.includes('qualification') ||
+      lowerRel.includes('education') ||
+      lowerRel.includes('marksheet') ||
+      lowerRel.includes('degree') ||
       lowerRel.includes('electricity') ||
       lowerRel.includes('payment_screenshot') ||
       lowerRel.includes('payment-screenshot');

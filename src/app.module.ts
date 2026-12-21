@@ -39,6 +39,9 @@ import mailConfig from './config/mail.config';
 import { CashfreeModule } from './modules/payments/cashfree/cashfree.module';
 import { MailModule } from './modules/mail/mail.module';
 import { TransactionsModule } from './modules/transactions/transactions.module';
+import { CommentsModule } from './modules/comments/comments.module';
+import { SuccessStoriesModule } from './modules/success-stories/success-stories.module';
+import { WhistleblowerLettersModule } from './modules/whistleblower-letters/whistleblower-letters.module';
 
 @Module({
   imports: [
@@ -87,6 +90,9 @@ import { TransactionsModule } from './modules/transactions/transactions.module';
     CashfreeModule,
     MailModule,
     TransactionsModule,
+    CommentsModule,
+    SuccessStoriesModule,
+    WhistleblowerLettersModule,
   ],
   providers: [
     {

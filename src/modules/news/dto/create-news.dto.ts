@@ -79,4 +79,9 @@ export class CreateNewsDto {
   @IsBoolean()
   @IsOptional()
   allow_comments?: boolean;
+
+  @ApiPropertyOptional({ description: 'Whether public comments are enabled', default: false })
+  @IsBoolean()
+  @IsOptional()
+  comments_enabled?: boolean;
 }
