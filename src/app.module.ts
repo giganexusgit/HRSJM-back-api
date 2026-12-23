@@ -42,6 +42,7 @@ import { TransactionsModule } from './modules/transactions/transactions.module';
 import { CommentsModule } from './modules/comments/comments.module';
 import { SuccessStoriesModule } from './modules/success-stories/success-stories.module';
 import { WhistleblowerLettersModule } from './modules/whistleblower-letters/whistleblower-letters.module';
+import { PetitionsModule } from './modules/petitions/petitions.module';
 
 @Module({
   imports: [
@@ -93,6 +94,7 @@ import { WhistleblowerLettersModule } from './modules/whistleblower-letters/whis
     CommentsModule,
     SuccessStoriesModule,
     WhistleblowerLettersModule,
+    PetitionsModule,
   ],
   providers: [
     {
