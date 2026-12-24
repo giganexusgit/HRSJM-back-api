@@ -84,4 +84,14 @@ export class CreateNewsDto {
   @IsBoolean()
   @IsOptional()
   comments_enabled?: boolean;
+
+  @ApiPropertyOptional({ description: 'Custom SEO / Open Graph title' })
+  @IsString()
+  @IsOptional()
+  seo_title?: string;
+
+  @ApiPropertyOptional({ description: 'Custom SEO / Open Graph description' })
+  @IsString()
+  @IsOptional()
+  seo_description?: string;
 }

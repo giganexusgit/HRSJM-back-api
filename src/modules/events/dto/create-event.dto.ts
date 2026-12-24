@@ -158,4 +158,16 @@ export class CreateEventDto {
   @IsBoolean()
   @IsOptional()
   comments_enabled?: boolean;
+
+  @ApiPropertyOptional({ description: 'Custom SEO / Open Graph title' })
+  @IsString()
+  @IsOptional()
+  @MaxLength(255)
+  seo_title?: string;
+
+  @ApiPropertyOptional({ description: 'Custom SEO / Open Graph description' })
+  @IsString()
+  @IsOptional()
+  @MaxLength(500)
+  seo_description?: string;
 }
