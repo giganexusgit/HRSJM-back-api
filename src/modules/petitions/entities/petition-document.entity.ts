@@ -8,6 +8,7 @@ export enum PetitionDocumentKind {
   DEPARTMENT_REPLY = 'DEPARTMENT_REPLY',
   SUPPORTING_DOC = 'SUPPORTING_DOC',
   FEATURED_IMAGE = 'FEATURED_IMAGE',
+  RELATED_IMAGE = 'RELATED_IMAGE',
 }
 
 @Entity('petition_documents')

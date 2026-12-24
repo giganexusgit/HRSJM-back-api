@@ -510,6 +510,27 @@ export class PetitionsService {
       .replace(/\\/g, '/');
 
     const kind = dto.document_kind ?? PetitionDocumentKind.OFFICIAL_LETTER;
+    if (kind === PetitionDocumentKind.RELATED_IMAGE) {
+      if (!file!.mimetype.startsWith('image/')) {
+        throw new BadRequestException({
+          message: 'Related images must be JPG, JPEG, PNG, or WEBP image files.',
+          code: 'INVALID_RELATED_IMAGE_TYPE',
+        });
+      }
+      const existingRelatedCount = await this.docRepo.count({
+        where: {
+          petition_id: petitionId,
+          document_kind: PetitionDocumentKind.RELATED_IMAGE,
+          deleted_at: IsNull(),
+        },
+      });
+      if (existingRelatedCount >= 3) {
+        throw new BadRequestException({
+          message: 'A maximum of 3 related images can be attached to a petition.',
+          code: 'MAX_RELATED_IMAGES_REACHED',
+        });
+      }
+    }
     const detectedPages =
       file!.mimetype === 'application/pdf' ? this.countPdfPages(file!.buffer) : 0;
     const resolvedPageCount =
