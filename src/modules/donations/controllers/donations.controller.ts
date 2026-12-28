@@ -46,11 +46,17 @@ export class DonationsController {
   }
 
   @Get(':id')
-  @ApiBearerAuth()
-  @UseGuards(JwtAuthGuard)
+  @UseGuards(OptionalJwtAuthGuard)
   @ApiOperation({ summary: 'Get donation details by ID' })
-  getById(@Param('id', ParseUUIDPipe) id: string) {
-    return this.donationsService.getById(id);
+  getById(
+    @Param('id', ParseUUIDPipe) id: string,
+    @AuthenticatedUser() user?: { sub: string; roles?: string[] },
+  ) {
+    const isPrivileged = Boolean(
+      user?.sub &&
+        (user.roles?.includes('ADMIN') || user.roles?.includes('ACCOUNTANT')),
+    );
+    return this.donationsService.getById(id, isPrivileged, user?.sub);
   }
 
   @Post(':id/refund')

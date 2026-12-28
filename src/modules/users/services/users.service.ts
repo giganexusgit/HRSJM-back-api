@@ -1,10 +1,12 @@
-import { BadRequestException, ConflictException, Injectable, InternalServerErrorException } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, InternalServerErrorException, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, In, Repository } from 'typeorm';
+import { Brackets, DataSource, In, IsNull, Repository } from 'typeorm';
 import { UserEntity } from '../entities/user.entity';
 import { UserRoleEntity } from '../entities/user-role.entity';
+import { RefreshTokenEntity } from '../entities/refresh-token.entity';
 import { RoleEntity } from '../../roles/entities/role.entity';
 import { RolePermissionEntity } from '../../roles/entities/role-permission.entity';
+import { CommonStatus } from '../../../common/enums/common-status.enum';
 
 import { MembershipEntity } from '../../memberships/entities/membership.entity';
 import { AssistanceRequestEntity } from '../../assistance/entities/assistance-request.entity';
@@ -33,6 +35,7 @@ export interface UserProfile {
   membership_category?: string | null;
   membership_number?: string | null;
   membership_days_remaining?: number | null;
+  is_lifetime?: boolean;
   assistance_status?: string | null;
   account_type?: 'general' | 'member' | 'seeker' | 'admin';
 }
@@ -48,30 +51,39 @@ export class UsersService {
   findByLoginIdentifier(identifier: string): Promise<UserEntity | null> {
     const clean = identifier.trim();
     const cleanDigits = clean.replace(/\D/g, '').slice(-10);
-    const qb = this.users.createQueryBuilder('u')
-      .where('LOWER(u.email) = LOWER(:ident)', { ident: clean });
-    if (cleanDigits.length === 10) {
-      qb.orWhere('u.mobile_number = :clean OR u.mobile_number = :digits OR u.mobile_number LIKE :ending', {
-        clean,
-        digits: cleanDigits,
-        ending: `%${cleanDigits}`,
-      });
-    } else {
-      qb.orWhere('u.mobile_number = :clean', { clean });
-    }
+    const qb = this.users
+      .createQueryBuilder('u')
+      .where('u.deleted_at IS NULL')
+      .andWhere(
+        new Brackets((w) => {
+          w.where('LOWER(u.email) = LOWER(:ident)', { ident: clean });
+          if (cleanDigits.length === 10) {
+            w.orWhere(
+              'u.mobile_number = :clean OR u.mobile_number = :digits OR u.mobile_number LIKE :ending',
+              {
+                clean,
+                digits: cleanDigits,
+                ending: `%${cleanDigits}`,
+              },
+            );
+          } else {
+            w.orWhere('u.mobile_number = :clean', { clean });
+          }
+        }),
+      );
     return qb.getOne();
   }
 
   findById(id: string): Promise<UserEntity | null> {
     return this.users.findOne({
-      where: { id },
+      where: { id, deleted_at: IsNull() },
       relations: ['user_roles', 'user_roles.role'],
     });
   }
 
   async getProfile(id: string): Promise<UserProfile | null> {
     const user = await this.users.findOne({
-      where: { id },
+      where: { id, deleted_at: IsNull() },
       relations: ['user_roles', 'user_roles.role'],
     });
     if (!user) return null;
@@ -127,9 +139,11 @@ export class UsersService {
     let membershipCategory: string | null = null;
     let membershipNumber: string | null = null;
     let membershipDaysRemaining: number | null = null;
+    let membershipHasRecord = false;
 
     if (membershipOrStatus && typeof membershipOrStatus === 'object') {
       const m = membershipOrStatus as MembershipEntity;
+      membershipHasRecord = true;
       membershipStatus = m.status;
       membershipExpiresAt = m.expiry_date ? new Date(m.expiry_date).toISOString() : null;
       membershipStartDate = m.start_date ? new Date(m.start_date).toISOString() : null;
@@ -149,6 +163,9 @@ export class UsersService {
     let accountType: 'general' | 'member' | 'seeker' | 'admin' = 'general';
     if (roleNames.some((r) => ['ADMIN', 'SUPER_ADMIN'].includes(r))) {
       accountType = 'admin';
+      // Admin accounts have lifetime validity with no expiration date
+      membershipExpiresAt = null;
+      membershipDaysRemaining = null;
     } else if (
       (roleNames.includes('MEMBER') && membershipStatus !== 'PENDING' && membershipStatus !== 'UNDER_REVIEW') ||
       membershipStatus === 'ACTIVE' ||
@@ -184,6 +201,7 @@ export class UsersService {
       membership_category: membershipCategory,
       membership_number: membershipNumber,
       membership_days_remaining: membershipDaysRemaining,
+      is_lifetime: accountType === 'admin' || (membershipHasRecord && !membershipExpiresAt),
       assistance_status: assistanceStatus ?? null,
       account_type: accountType,
     };
@@ -259,9 +277,15 @@ export class UsersService {
           });
         }
       } else {
+        const targetRole = input.roleName ?? 'USER';
         role = await manager
           .getRepository(RoleEntity)
-          .findOne({ where: { name: input.roleName ?? 'USER' } });
+          .findOne({ where: { name: targetRole } });
+        if (!role) {
+          role = await manager
+            .getRepository(RoleEntity)
+            .findOne({ where: { name: 'USER' } });
+        }
         if (!role) {
           throw new InternalServerErrorException({
             message: 'Default role is missing',
@@ -369,15 +393,23 @@ export class UsersService {
   }
 
   async assertNoDuplicates(mobile: string, email?: string | null): Promise<void> {
+    const cleanMobile = mobile.replace(/\D/g, '').slice(-10);
+    if (cleanMobile.length !== 10) {
+      throw new BadRequestException({
+        message: 'Mobile number must be exactly 10 digits',
+        code: 'INVALID_PHONE_NUMBER',
+        details: null,
+      });
+    }
     const clash = await this.users.findOne({
       where: [
-        { mobile_number: mobile },
+        { mobile_number: cleanMobile },
         ...(email ? [{ email: email.toLowerCase() }] : []),
       ],
       select: ['id', 'mobile_number', 'email'],
     });
     if (!clash) return;
-    if (clash.mobile_number === mobile) {
+    if (clash.mobile_number === cleanMobile) {
       throw new ConflictException({
         message: 'Mobile number already registered',
         code: 'MOBILE_NUMBER_TAKEN',
@@ -460,5 +492,45 @@ export class UsersService {
     user.password_hash = newPasswordHash;
     user.updated_by = user.id;
     await this.users.save(user);
+  }
+
+  /**
+   * Self-service soft delete: sets deleted_at (hiding user from all tables),
+   * marks status INACTIVE, anonymizes personal identifiable data, and revokes tokens.
+   */
+  async deleteMyAccount(userId: string): Promise<{ success: boolean; message: string }> {
+    const user = await this.users.findOne({
+      where: { id: userId, deleted_at: IsNull() },
+    });
+    if (!user) {
+      throw new NotFoundException({
+        message: 'Account not found or already deleted',
+        code: 'USER_NOT_FOUND',
+        details: null,
+      });
+    }
+
+    user.deleted_at = new Date();
+    user.deleted_by = user.id;
+    user.status = CommonStatus.INACTIVE;
+    user.full_name = 'Deleted User';
+    user.email = null;
+    user.mobile_number = `del_${user.id.replace(/-/g, '').slice(0, 15)}`;
+    user.avatar = null;
+    user.dob = null;
+    user.gender = null;
+    user.address = null;
+    user.updated_by = user.id;
+    await this.users.save(user);
+
+    await this.dataSource.getRepository(RefreshTokenEntity).update(
+      { user_id: user.id, revoked_at: IsNull() },
+      { revoked_at: new Date() },
+    );
+
+    return {
+      success: true,
+      message: 'Your account and personal data have been deleted.',
+    };
   }
 }

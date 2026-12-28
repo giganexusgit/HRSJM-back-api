@@ -10,9 +10,31 @@ export class ReceiptsService {
     private readonly receiptsRepo: Repository<ReceiptEntity>,
   ) {}
 
-  private enrichReceiptWithCause(r: ReceiptEntity): any {
+  private enrichReceiptWithCause(r: ReceiptEntity, maskPii = false): any {
     if (r.user) {
       delete (r.user as { password_hash?: string }).password_hash;
+      if (maskPii) {
+        if (r.user.mobile_number) {
+          const m = r.user.mobile_number.trim();
+          r.user.mobile_number = m.length >= 10 ? `${m.slice(0, 2)}******${m.slice(-2)}` : '******';
+        }
+        if (r.user.email) {
+          const parts = r.user.email.split('@');
+          r.user.email = `${parts[0].slice(0, 1)}***@${parts[1] || ''}`;
+        }
+      }
+    }
+
+    if (maskPii && r.donation_payment?.donation) {
+      const don = r.donation_payment.donation;
+      if (don.donor_mobile) {
+        const m = don.donor_mobile.trim();
+        don.donor_mobile = m.length >= 10 ? `${m.slice(0, 2)}******${m.slice(-2)}` : '******';
+      }
+      if (don.donor_email) {
+        const parts = don.donor_email.split('@');
+        don.donor_email = `${parts[0].slice(0, 1)}***@${parts[1] || ''}`;
+      }
     }
 
     let cause: string | null = null;
@@ -76,11 +98,29 @@ export class ReceiptsService {
     return this.enrichReceiptWithCause(receipt);
   }
 
-  async getByDonationPaymentId(donationId: string): Promise<ReceiptEntity> {
-    const receipt = await this.receiptsRepo.findOne({
-      where: { donation_payment_id: donationId },
-      relations: ['user', 'donation_payment', 'donation_payment.donation'],
-    });
+  async getByDonationPaymentId(
+    donationId: string,
+    isPrivileged = false,
+    actingUserId?: string,
+  ): Promise<ReceiptEntity> {
+    const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+    const isUuid = UUID_REGEX.test(donationId);
+
+    const qb = this.receiptsRepo
+      .createQueryBuilder('receipt')
+      .leftJoinAndSelect('receipt.user', 'user')
+      .leftJoinAndSelect('receipt.donation_payment', 'donation_payment')
+      .leftJoinAndSelect('donation_payment.donation', 'donation');
+
+    if (isUuid) {
+      qb.where('receipt.donation_payment_id = :id', { id: donationId })
+        .orWhere('donation_payment.donation_id = :id', { id: donationId })
+        .orWhere('receipt.id = :id', { id: donationId });
+    } else {
+      qb.where('receipt.receipt_number = :id', { id: donationId });
+    }
+
+    const receipt = await qb.getOne();
 
     if (!receipt) {
       throw new NotFoundException({
@@ -90,7 +130,9 @@ export class ReceiptsService {
       });
     }
 
-    return this.enrichReceiptWithCause(receipt);
+    const isOwner = actingUserId && receipt.user_id === actingUserId;
+    const shouldMaskPii = !isPrivileged && !isOwner;
+    return this.enrichReceiptWithCause(receipt, shouldMaskPii);
   }
 
   async listAll(page = 1, limit = 20): Promise<{

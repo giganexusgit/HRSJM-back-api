@@ -25,6 +25,12 @@ export enum RelatedEntityType {
   OTHER = 'OTHER',
 }
 
+export enum DocumentVerificationStatus {
+  PENDING = 'PENDING',
+  APPROVED = 'APPROVED',
+  REJECTED = 'REJECTED',
+}
+
 @Entity('documents')
 @Index('idx_documents_user_id', ['user_id'])
 @Index('idx_documents_related', ['related_entity_type', 'related_entity_id'])
@@ -72,4 +78,20 @@ export class DocumentEntity extends BaseEntity {
 
   @Column({ type: 'boolean', default: false })
   is_archived: boolean;
+
+  @Column({
+    type: 'varchar',
+    length: 20,
+    default: DocumentVerificationStatus.PENDING,
+  })
+  verification_status: DocumentVerificationStatus;
+
+  @Column({ type: 'text', nullable: true })
+  rejection_remarks: string | null;
+
+  @Column({ type: 'uuid', nullable: true })
+  reviewed_by: string | null;
+
+  @Column({ type: 'timestamptz', nullable: true })
+  reviewed_at: Date | null;
 }

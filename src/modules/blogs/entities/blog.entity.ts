@@ -59,4 +59,13 @@ export class BlogEntity extends BaseEntity {
 
   @Column({ type: 'boolean', default: true })
   allow_comments: boolean;
+
+  @Column({ type: 'boolean', default: false, name: 'comments_enabled' })
+  comments_enabled: boolean;
+
+  @Column({ type: 'varchar', length: 255, nullable: true })
+  seo_title: string | null;
+
+  @Column({ type: 'varchar', length: 500, nullable: true })
+  seo_description: string | null;
 }

@@ -73,7 +73,7 @@ export class UpdateOfficialMembershipCategoryFees1790770000000 implements Migrat
         validity_days: 1825,
       },
       {
-        name: 'Counsellor of State',
+        name: 'Counselor of State',
         code: 'COUNSELLOR_OF_STATE',
         description: 'Qualification: Minimum 12th Pass · 5 Years Validity',
         fee: 5000.00,
@@ -96,7 +96,7 @@ export class UpdateOfficialMembershipCategoryFees1790770000000 implements Migrat
       {
         name: 'National Legal Council Cell',
         code: 'NATIONAL_LEGAL_COUNCIL_CELL',
-        description: 'Qualification: Advocate / Retd. Judge · 10 Years Validity',
+        description: 'Qualification: National Legal Council Cell · 10 Years Validity',
         fee: 10000.00,
         validity_days: 3650,
       },
@@ -117,7 +117,7 @@ export class UpdateOfficialMembershipCategoryFees1790770000000 implements Migrat
       {
         name: 'National Political Council Cell',
         code: 'NATIONAL_POLITICAL_COUNCIL_CELL',
-        description: 'Qualification: Graduate / Degree (For Politicians) · 10 Years Validity',
+        description: 'Qualification: Graduate / Degree (For Politicians Public Social Works) · 10 Years Validity',
         fee: 10000.00,
         validity_days: 3650,
       },

@@ -38,6 +38,7 @@ export class EventsService {
     const skip = (page - 1) * limit;
 
     // 0. Automatically mark past UPCOMING events as COMPLETED when end date has passed
+    //    unless an admin updated the event after its scheduled end/start time.
     try {
       await this.eventRepo
         .createQueryBuilder()
@@ -48,6 +49,7 @@ export class EventsService {
           '((end_at IS NOT NULL AND end_at < :now) OR (end_at IS NULL AND start_at < :now))',
           { now: new Date() },
         )
+        .andWhere('updated_at <= COALESCE(end_at, start_at)')
         .execute();
     } catch {
       // Ignore update errors if read-only or concurrent
@@ -86,6 +88,12 @@ export class EventsService {
         '(LOWER(e.title) LIKE :s OR LOWER(e.location) LIKE :s OR LOWER(e.category) LIKE :s)',
         { s },
       );
+    }
+
+    const isEnabledFilter = dto.is_enabled ?? dto.isEnabled;
+    if (isEnabledFilter && isEnabledFilter.toLowerCase() !== 'all') {
+      const boolVal = isEnabledFilter.toLowerCase() === 'true';
+      qb.andWhere('e.is_enabled = :isEnabled', { isEnabled: boolVal });
     }
 
     if (dto.status === EventStatus.UPCOMING) {
@@ -132,8 +140,32 @@ export class EventsService {
   }
 
   async create(dto: CreateEventDto, userId?: string): Promise<EventEntity> {
+    const isEnabled =
+      dto.is_enabled !== undefined
+        ? dto.is_enabled
+        : dto.isEnabled !== undefined
+        ? dto.isEnabled
+        : true;
+
+    const isDonationEnabled =
+      dto.is_donation_enabled !== undefined
+        ? dto.is_donation_enabled
+        : dto.isDonationEnabled !== undefined
+        ? dto.isDonationEnabled
+        : false;
+
+    const donationMessage =
+      dto.donation_message !== undefined
+        ? dto.donation_message
+        : dto.donationMessage !== undefined
+        ? dto.donationMessage
+        : null;
+
     const event = this.eventRepo.create({
       ...dto,
+      is_enabled: Boolean(isEnabled),
+      is_donation_enabled: Boolean(isDonationEnabled),
+      donation_message: isDonationEnabled && donationMessage ? donationMessage.trim() : null,
       created_by: userId ?? null,
       updated_by: userId ?? null,
       start_at: new Date(dto.start_at),
@@ -176,10 +208,28 @@ export class EventsService {
     if (dto.end_at !== undefined) {
       event.end_at = dto.end_at ? new Date(dto.end_at) : null;
     }
+    if (dto.is_enabled !== undefined || dto.isEnabled !== undefined) {
+      event.is_enabled = Boolean(
+        dto.is_enabled !== undefined ? dto.is_enabled : dto.isEnabled,
+      );
+    }
+    if (dto.is_donation_enabled !== undefined || dto.isDonationEnabled !== undefined) {
+      event.is_donation_enabled = Boolean(
+        dto.is_donation_enabled !== undefined ? dto.is_donation_enabled : dto.isDonationEnabled,
+      );
+    }
+    if (dto.donation_message !== undefined || dto.donationMessage !== undefined) {
+      const msg = dto.donation_message !== undefined ? dto.donation_message : dto.donationMessage;
+      event.donation_message = msg ? msg.trim() : null;
+    }
 
     Object.assign(event, {
       ...dto,
+      is_enabled: event.is_enabled,
+      is_donation_enabled: event.is_donation_enabled,
+      donation_message: event.donation_message,
       updated_by: userId ?? null,
+      updated_at: new Date(),
       start_at: dto.start_at ? new Date(dto.start_at) : event.start_at,
       end_at: dto.end_at !== undefined ? (dto.end_at ? new Date(dto.end_at) : null) : event.end_at,
     });

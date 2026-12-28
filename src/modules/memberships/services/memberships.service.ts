@@ -10,6 +10,7 @@ import { Brackets, DataSource, In, IsNull, Repository } from 'typeorm';
 import * as bcrypt from 'bcryptjs';
 import { createHash, randomBytes } from 'crypto';
 import { UserEntity } from '../../users/entities/user.entity';
+import { UserRoleEntity } from '../../users/entities/user-role.entity';
 import { RefreshTokenEntity } from '../../users/entities/refresh-token.entity';
 import { PasswordResetTokenEntity } from '../../users/entities/password-reset-token.entity';
 import { AdminResetPasswordDto } from '../dto/admin-reset-password.dto';
@@ -20,13 +21,25 @@ import { UsersService } from '../../users/services/users.service';
 import { CreateMembershipDto } from '../dto/create-membership.dto';
 import { UpdateMembershipDto } from '../dto/update-membership.dto';
 import { KitFulfillmentDto } from '../dto/kit-fulfillment.dto';
+import { VerifyMembershipDocumentDto } from '../dto/verify-membership-document.dto';
+import { ResubmitMembershipDocumentDto } from '../dto/resubmit-membership-document.dto';
 import { ListMembershipsDto } from '../dto/list-memberships.dto';
 import { UpdateMembershipStatusDto } from '../dto/update-membership-status.dto';
 import { CommonStatus } from '../../../common/enums/common-status.enum';
 import { MembershipStatus } from '../../../common/enums/membership-status.enum';
 import { AuditService } from '../../audit/services/audit.service';
 import { DocumentsService } from '../../documents/services/documents.service';
-import { DocumentType, RelatedEntityType } from '../../documents/entities/document.entity';
+import {
+  DocumentType,
+  DocumentVerificationStatus,
+  RelatedEntityType,
+} from '../../documents/entities/document.entity';
+import {
+  MEMBERSHIP_POSITIONS,
+  MEMBERSHIP_POSITIONS_DATA,
+  isValidMembershipPosition,
+  normalizeMembershipPosition,
+} from '../constants/membership-positions.constant';
 
 import {
   RenewalPaymentStatus,
@@ -41,6 +54,12 @@ import { NotificationsService } from '../../notifications/services/notifications
 import { MailService } from '../../mail/mail.service';
 import { validateAgeEligibility } from '../../../common/utils/age.util';
 import { resolveMembershipValidityDays } from '../utils/membership-validity.util';
+import { AccountEntity } from '../../accounting/entities/account.entity';
+import { AccountingEntryEntity } from '../../accounting/entities/accounting-entry.entity';
+import { AccountingEntryLineEntity } from '../../accounting/entities/accounting-entry-line.entity';
+import { AccountType, ReferenceType } from '../../accounting/enums/accounting.enums';
+import { ReceiptEntryEntity } from '../../receipt-entries/entities/receipt-entry.entity';
+import { ReceiptPaymentMethod, ReceiptStatus } from '../../receipt-entries/enums/receipt-entry.enums';
 
 @Injectable()
 export class MembershipsService {
@@ -63,7 +82,7 @@ export class MembershipsService {
     private readonly notifications: NotificationsService,
     private readonly mailService: MailService,
     private readonly dataSource: DataSource,
-  ) {}
+  ) { }
 
   async apply(
     dto: CreateMembershipDto,
@@ -102,7 +121,7 @@ export class MembershipsService {
       try {
         const actingUser = await this.usersService.findById(actingUserId);
         rawDob = actingUser?.dob;
-      } catch {}
+      } catch { }
     }
     const ageCheck = validateAgeEligibility(rawDob);
     if (!ageCheck.isValid) {
@@ -125,15 +144,158 @@ export class MembershipsService {
 
     const inputPersonal = (dto.personal_details as any) || {};
     const inputAppData = (dto.application_data as any) || {};
+
+    // Enforce District-Level Only validation for district_only flow or when jurisdiction/designation is specified
+    if (!isAdmin) {
+      const DISTRICT_LEVEL_DESIGNATIONS = [
+        'District President',
+        'District Vice President',
+        'District General Secretary',
+        'District Secretary',
+        'District Joint Secretary',
+        'District Treasurer',
+        'District Executive Member',
+        'District Coordinator',
+      ];
+      const reqJurisdiction = String(inputAppData.jurisdiction_level || inputPersonal.jurisdiction_level || '').trim();
+      if (reqJurisdiction && reqJurisdiction.toLowerCase() !== 'district level council') {
+        throw new BadRequestException({
+          message: 'Only District Level Council appointments are permitted in this application.',
+          code: 'DISTRICT_LEVEL_ONLY',
+        });
+      }
+      const reqDesignation = String(inputAppData.designation || inputPersonal.designation || '').trim();
+      if (
+        reqDesignation &&
+        !DISTRICT_LEVEL_DESIGNATIONS.some((d) => d.toLowerCase() === reqDesignation.toLowerCase())
+      ) {
+        throw new BadRequestException({
+          message: 'Only approved district-level designations are permitted.',
+          code: 'INVALID_DISTRICT_DESIGNATION',
+        });
+      }
+      if (
+        inputAppData.application_flow === 'district_only' &&
+        inputAppData.package_name &&
+        /\b(national|state)\b/i.test(String(inputAppData.package_name))
+      ) {
+        throw new BadRequestException({
+          message: 'National and State-level posts are not permitted in district-level applications.',
+          code: 'DISTRICT_LEVEL_ONLY',
+        });
+      }
+    }
     const isPaidInitial = inputAppData.payment_status === 'SUCCESS' || inputAppData.payment_completed === true;
     let shouldBeActive = Boolean(isAdmin && isPaidInitial);
     const rawDocs = (inputAppData.documents as any[]) || [];
+
+    // Enforce 4 mandatory documents + format/size validation for applicant submissions (unless admin-created)
+    const classifyDocSlot = (d: any): string => {
+      const s = `${d?.type || ''} ${d?.id || ''} ${d?.title || ''} ${d?.name || ''} ${d?.fileName || ''}`.toLowerCase();
+      if (s.includes('signature') || s.includes('sign')) return 'SIGNATURE';
+      if (s.includes('qualification') || s.includes('education') || s.includes('marksheet') || s.includes('degree') || s.includes('school')) return 'QUALIFICATION';
+      if (s.includes('photograph') || s.includes('photo') || s.includes('avatar') || s.includes('profile')) return 'PHOTOGRAPH';
+      if (s.includes('aadhar') || s.includes('aadhaar') || s.includes('identity') || s.includes('id_proof') || s.includes('id-proof')) return 'AADHAAR_CARD';
+      return '';
+    };
+
+    if (!isAdmin) {
+      const providedSlots = new Set<string>();
+      for (const d of rawDocs) {
+        const hasContent = Boolean(d?.uri || d?.fileUri || d?.url || d?.storage_path);
+        const slot = classifyDocSlot(d);
+        if (slot && hasContent) {
+          providedSlots.add(slot);
+
+          // Validate extension, MIME type, and file size
+          const fileName = String(d?.fileName || d?.file_name || d?.name || '');
+          const uri = String(d?.uri || d?.fileUri || '');
+          const isPhoto = slot === 'PHOTOGRAPH';
+          const maxBytes = (slot === 'PHOTOGRAPH' || slot === 'SIGNATURE') ? 2 * 1024 * 1024 : 5 * 1024 * 1024;
+          const maxLabel = (slot === 'PHOTOGRAPH' || slot === 'SIGNATURE') ? '2 MB' : '5 MB';
+
+          if (fileName) {
+            const extOk = isPhoto
+              ? /\.(jpg|jpeg|png)$/i.test(fileName)
+              : /\.(jpg|jpeg|png|pdf)$/i.test(fileName);
+            if (!extOk) {
+              throw new BadRequestException({
+                message: `Invalid file extension for ${d?.title || slot}. Allowed: ${isPhoto ? 'JPG, JPEG, PNG' : 'JPG, JPEG, PNG, PDF'}.`,
+                code: 'INVALID_FILE_EXTENSION',
+              });
+            }
+          }
+
+          if (uri.startsWith('data:')) {
+            const match = uri.match(/^data:([a-zA-Z0-9]+\/[a-zA-Z0-9-.+]+);base64,(.+)$/);
+            if (!match) {
+              throw new BadRequestException({
+                message: `Invalid encoded file data for ${d?.title || slot}.`,
+                code: 'INVALID_FILE_DATA',
+              });
+            }
+            const mime = match[1].toLowerCase();
+            const allowedMimes = isPhoto
+              ? ['image/jpeg', 'image/jpg', 'image/png']
+              : ['image/jpeg', 'image/jpg', 'image/png', 'application/pdf'];
+            if (!allowedMimes.includes(mime)) {
+              throw new BadRequestException({
+                message: `Invalid MIME type (${mime}) for ${d?.title || slot}.`,
+                code: 'INVALID_MIME_TYPE',
+              });
+            }
+            const decodedBytes = Math.floor((match[2].length * 3) / 4);
+            if (decodedBytes > maxBytes) {
+              throw new BadRequestException({
+                message: `${d?.title || slot} exceeds maximum size of ${maxLabel}.`,
+                code: 'FILE_TOO_LARGE',
+              });
+            }
+          }
+        }
+      }
+
+      const requiredSlots: Array<{ key: string; label: string }> = [
+        { key: 'PHOTOGRAPH', label: 'Passport Size Photograph' },
+        { key: 'SIGNATURE', label: 'Applicant Signature' },
+        { key: 'AADHAAR_CARD', label: 'Full Aadhaar Card' },
+        { key: 'QUALIFICATION', label: 'Education Proof' },
+      ];
+
+      const missingLabels = requiredSlots
+        .filter((r) => !providedSlots.has(r.key))
+        .map((r) => r.label);
+
+      if (missingLabels.length > 0) {
+        throw new BadRequestException({
+          message: `Missing mandatory documents: ${missingLabels.join(', ')}`,
+          code: 'MISSING_MANDATORY_DOCUMENTS',
+          details: { missing: missingLabels },
+        });
+      }
+    }
+
+    // Mask raw Aadhaar numbers if provided so full Aadhaar numbers are never stored in plaintext
+    const maskAadhaar = (val: unknown): string | undefined => {
+      if (typeof val !== 'string') return undefined;
+      const digits = val.replace(/\D/g, '');
+      if (digits.length === 12) {
+        return `XXXX-XXXX-${digits.slice(-4)}`;
+      }
+      return val;
+    };
+    if (inputAppData.aadhaarNumber) {
+      inputAppData.aadhaarNumber = maskAadhaar(inputAppData.aadhaarNumber);
+    }
+    if (inputPersonal.aadhaar_number) {
+      inputPersonal.aadhaar_number = maskAadhaar(inputPersonal.aadhaar_number);
+    }
     const photoDoc = Array.isArray(rawDocs)
       ? rawDocs.find((d: any) =>
-          ['photograph', 'photo', 'profile'].some((k) =>
-            (d.type || d.title || d.fileName || d.name || '').toLowerCase().includes(k),
-          ),
-        )
+        ['photograph', 'photo', 'profile'].some((k) =>
+          (d.type || d.title || d.fileName || d.name || '').toLowerCase().includes(k),
+        ),
+      )
       : undefined;
 
     const resolvedAvatar =
@@ -360,7 +522,7 @@ export class MembershipsService {
         existingActiveOrPending.expiry_date = expiry;
         try {
           await this.usersService.assignMemberRole(targetUserId);
-        } catch {}
+        } catch { }
       } else {
         existingActiveOrPending.approval_date = null;
       }
@@ -444,35 +606,19 @@ export class MembershipsService {
 
     const saved = await this.memberships.save(membership);
 
-    // Save all application documents and avatar into the dedicated application folder
+    // Save all application documents into the dedicated application folder (preventing duplicate slots)
     const userNumber = 'USER' + (targetUserId.replace(/\D/g, '').slice(-4) || targetUserId.slice(0, 8).toUpperCase());
     const appNumber = saved.membership_number || initialNumber;
 
-    const avatarCandidate = dto.avatar || (dto.personal_details as any)?.avatar;
-    if (avatarCandidate && typeof avatarCandidate === 'string' && avatarCandidate.startsWith('data:')) {
-      try {
-        const savedAvatar = await this.documentsService.saveDocumentToApplicationFolder({
-          userId: targetUserId,
-          applicationNumber: appNumber,
-          userNumber,
-          documentName: 'Applicant Photograph (Profile Photo)',
-          documentType: DocumentType.MEMBERSHIP_DOCUMENT,
-          relatedEntityType: RelatedEntityType.MEMBERSHIP,
-          relatedEntityId: saved.id,
-          fileName: 'applicant_photograph.jpg',
-          dataUriOrBuffer: avatarCandidate,
-          actingUserId: actingUserId || targetUserId,
-        });
-        if (savedAvatar) {
-          if (saved.application_data) { (saved.application_data as any).avatar = `/${savedAvatar.storage_path.replace(/\\/g, '/')}`; }
-        }
-      } catch (avErr: any) {
-        console.warn(`[MembershipsService] Could not save avatar file: ${avErr?.message}`);
-      }
-    }
+    const savedSlots = new Set<string>();
+    const dedupedDocs: any[] = [];
 
     if (Array.isArray((appData as any)?.documents)) {
       for (const doc of (appData as any).documents) {
+        const slot = classifyDocSlot(doc) || String(doc.id || doc.type || doc.title || '').toUpperCase();
+        if (slot && savedSlots.has(slot)) {
+          continue; // Prevent duplicate uploads for the same document slot
+        }
         const docUri = doc.uri || doc.fileUri;
         if (docUri && typeof docUri === 'string' && docUri.startsWith('data:')) {
           try {
@@ -489,17 +635,70 @@ export class MembershipsService {
               actingUserId: actingUserId || targetUserId,
             });
             if (savedDoc) {
+              if (slot) savedSlots.add(slot);
+              doc.id = savedDoc.id;
               doc.uri = `/${savedDoc.storage_path.replace(/\\/g, '/')}`;
               doc.storage_path = savedDoc.storage_path;
+              doc.fileSize = savedDoc.file_size;
+              doc.submittedAt = savedDoc.created_at;
+              if (slot === 'PHOTOGRAPH') {
+                if (appData) {
+                  (appData as any).avatar = doc.uri;
+                  (appData as any).avatarUrl = doc.uri;
+                }
+                try {
+                  await this.dataSource.getRepository(UserEntity).update(targetUserId, { avatar: doc.uri });
+                } catch { }
+              }
             }
           } catch (docErr: any) {
             console.warn(`[MembershipsService] Could not save document ${doc.title}: ${docErr?.message}`);
           }
         }
+        dedupedDocs.push(doc);
       }
-      saved.application_data = appData;
-      await this.memberships.save(saved);
+      (appData as any).documents = dedupedDocs;
     }
+
+    // Only save separate avatar file if no PHOTOGRAPH document was already saved
+    const avatarCandidate = dto.avatar || (dto.personal_details as any)?.avatar || (appData as any)?.avatar || (appData as any)?.avatarUrl;
+    if (!savedSlots.has('PHOTOGRAPH') && avatarCandidate && typeof avatarCandidate === 'string' && avatarCandidate.startsWith('data:')) {
+      try {
+        const savedAvatar = await this.documentsService.saveDocumentToApplicationFolder({
+          userId: targetUserId,
+          applicationNumber: appNumber,
+          userNumber,
+          documentName: 'Passport Size Photograph',
+          documentType: DocumentType.MEMBERSHIP_DOCUMENT,
+          relatedEntityType: RelatedEntityType.MEMBERSHIP,
+          relatedEntityId: saved.id,
+          fileName: 'applicant_photograph.jpg',
+          dataUriOrBuffer: avatarCandidate,
+          actingUserId: actingUserId || targetUserId,
+        });
+        if (savedAvatar) {
+          const avatarUrl = `/${savedAvatar.storage_path.replace(/\\/g, '/')}`;
+          if (appData) {
+            (appData as any).avatar = avatarUrl;
+            (appData as any).avatarUrl = avatarUrl;
+          }
+          if (saved.application_data) {
+            (saved.application_data as any).avatar = avatarUrl;
+            (saved.application_data as any).avatarUrl = avatarUrl;
+          }
+          try {
+            await this.dataSource.getRepository(UserEntity).update(targetUserId, { avatar: avatarUrl });
+          } catch (uErr: any) {
+            console.warn(`[MembershipsService] Could not update user avatar_url: ${uErr?.message}`);
+          }
+        }
+      } catch (avErr: any) {
+        console.warn(`[MembershipsService] Could not save avatar file: ${avErr?.message}`);
+      }
+    }
+
+    saved.application_data = appData;
+    await this.memberships.save(saved);
 
     if (shouldBeActive) {
       try {
@@ -522,22 +721,136 @@ export class MembershipsService {
           where: { membership_id: saved.id },
         });
         if (!existingPayment) {
+          const paymentObj = extraData.payment as Record<string, any> | undefined;
+          const resolvedGatewayRef =
+            (extraData.gateway_payment_id as string) ||
+            (extraData.payment_reference as string) ||
+            (extraData.payment_order_id as string) ||
+            (paymentObj?.transactionId as string) ||
+            (paymentObj?.orderId as string) ||
+            `PAY-${Date.now()}`;
+          const resolvedMethod =
+            (extraData.payment_mode as string) ||
+            (paymentObj?.method as string) ||
+            'CASHFREE';
+
           const newPayment = this.payments.create({
             membership_id: saved.id,
             user_id: targetUserId,
             amount: feeAmount,
-            payment_method: (extraData.payment_mode as string) || 'ONLINE',
+            payment_method: resolvedMethod,
             payment_status: 'SUCCESS',
-            gateway_payment_id:
-              (extraData.payment_order_id as string) ||
-              (extraData.payment_reference as string) ||
-              (extraData.gateway_payment_id as string) ||
-              `PAY-${Date.now()}`,
+            gateway_payment_id: resolvedGatewayRef,
             payment_date: new Date(),
             created_by: actingUserId || targetUserId,
             updated_by: actingUserId || targetUserId,
           });
-          await this.payments.save(newPayment);
+          const savedPayment = await this.payments.save(newPayment);
+
+          // Atomically generate double-entry accounting entry, official receipt, and receipt voucher
+          try {
+            const isCash = savedPayment.payment_method === 'CASH';
+            const receivingCode = isCash ? '1002' : '1001';
+            const entryDate = new Date();
+
+            await this.dataSource.transaction(async (manager) => {
+              let incAcc = await manager.findOne(AccountEntity, { where: { account_code: '4001' } });
+              if (!incAcc) incAcc = await manager.findOne(AccountEntity, { where: { account_type: AccountType.INCOME } });
+              let recAcc = await manager.findOne(AccountEntity, { where: { account_code: receivingCode } });
+              if (!recAcc) recAcc = await manager.findOne(AccountEntity, { where: { account_type: AccountType.ASSET } });
+
+              if (incAcc && recAcc) {
+                const journal = await manager.save(AccountingEntryEntity, {
+                  entry_number: `JV-${entryDate.getFullYear()}-${Math.floor(10000 + Math.random() * 90000)}`,
+                  entry_date: entryDate,
+                  reference_type: ReferenceType.MEMBERSHIP_PAYMENT,
+                  reference_id: savedPayment.id,
+                  narration: `Membership payment verified via ${savedPayment.payment_method}`,
+                  total_debit: savedPayment.amount,
+                  total_credit: savedPayment.amount,
+                  is_balanced: true,
+                  created_by: actingUserId || targetUserId,
+                });
+
+                await manager.save(AccountingEntryLineEntity, [
+                  {
+                    accounting_entry_id: journal.id,
+                    account_id: recAcc.id,
+                    debit: savedPayment.amount,
+                    credit: 0,
+                    narration: `Membership payment received (${savedPayment.payment_method})`,
+                  },
+                  {
+                    accounting_entry_id: journal.id,
+                    account_id: incAcc.id,
+                    debit: 0,
+                    credit: savedPayment.amount,
+                    narration: 'Membership fee income',
+                  },
+                ]);
+
+                const rand = Math.floor(10000 + Math.random() * 90000);
+                const receiptNumber = `HRSJM-REC-${entryDate.getFullYear()}-${rand}`;
+                const receipt = manager.create(ReceiptEntity, {
+                  receipt_number: receiptNumber,
+                  receipt_date: entryDate,
+                  user_id: targetUserId,
+                  membership_payment_id: savedPayment.id,
+                  amount: savedPayment.amount,
+                  payment_method: savedPayment.payment_method || 'ONLINE',
+                  receipt_type: 'MEMBERSHIP',
+                  issued_to: dto.full_name || 'Member',
+                  notes: 'New Membership Registration Fee',
+                  accounting_entry_id: journal.id,
+                  created_by: actingUserId || targetUserId,
+                });
+                await manager.save(receipt);
+
+                let seq = 1;
+                try {
+                  const seqRes = await manager.query(`SELECT nextval('receipt_voucher_number_seq') AS seq`);
+                  seq = parseInt(seqRes?.[0]?.seq ?? '1', 10);
+                } catch {
+                  seq = Math.floor(1000 + Math.random() * 9000);
+                }
+                const y = entryDate.getUTCFullYear();
+                const m = String(entryDate.getUTCMonth() + 1).padStart(2, '0');
+                const d = String(entryDate.getUTCDate()).padStart(2, '0');
+                const voucherNumber = `REC-${y}${m}${d}-${String(seq).padStart(5, '0')}`;
+
+                let recMethod: ReceiptPaymentMethod = ReceiptPaymentMethod.BANK_TRANSFER;
+                const rawMethod = String(savedPayment.payment_method || '').toUpperCase();
+                if (rawMethod === 'CASH') recMethod = ReceiptPaymentMethod.CASH;
+                else if (rawMethod === 'CHEQUE') recMethod = ReceiptPaymentMethod.CHEQUE;
+                else if (rawMethod === 'CARD') recMethod = ReceiptPaymentMethod.CARD;
+                else if (rawMethod === 'UPI' || rawMethod.includes('ONLINE') || rawMethod.includes('CASHFREE')) recMethod = ReceiptPaymentMethod.UPI;
+
+                const memberNumber = saved.membership_number || 'Pending';
+                const memberName = dto.full_name || 'Member';
+                const contactParts = [dto.mobile_number, dto.email].filter(Boolean).join(' / ');
+                const refNum = savedPayment.gateway_payment_id || `REF-${voucherNumber}`;
+
+                const appSource = (extraData.source as string) || 'Website Portal';
+                const receiptEntry = manager.create(ReceiptEntryEntity, {
+                  voucher_number: voucherNumber,
+                  receipt_date: entryDate,
+                  received_from: `${memberName} (Member: ${memberNumber})`.slice(0, 150).trim(),
+                  income_account_id: incAcc.id,
+                  received_in_account_id: recAcc.id,
+                  amount: savedPayment.amount,
+                  payment_method: recMethod,
+                  reference_number: refNum.slice(0, 100),
+                  description: `[${appSource}] New Membership Registration | Member: ${memberName}${contactParts ? ` (${contactParts})` : ''} | Status: New Member (ID: ${memberNumber}) | Category: ${category.name} | Source: ${appSource} | Payment ID: ${refNum}`,
+                  status: ReceiptStatus.POSTED,
+                  accounting_entry_id: journal.id,
+                  created_by: actingUserId || targetUserId,
+                });
+                await manager.save(receiptEntry);
+              }
+            });
+          } catch (syncErr: any) {
+            console.warn(`[MembershipsService] Could not auto-generate receipt voucher: ${syncErr?.message}`);
+          }
         }
       } catch (payErr: any) {
         console.warn(`[MembershipsService] Could not persist payment record: ${payErr?.message}`);
@@ -625,6 +938,7 @@ export class MembershipsService {
           ? Number(String(appData.package_fee).replace(/[^0-9.]/g, ''))
           : 0;
 
+      const paymentObj = extraData.payment as Record<string, any> | undefined;
       this.mailService
         .sendMembershipPaymentSuccessEmail({
           applicantName: dto.full_name || (appData.full_name as string) || 'Applicant',
@@ -634,13 +948,19 @@ export class MembershipsService {
           categoryName: category.name || (appData.package_name as string) || 'Membership',
           amount: feeAmount,
           transactionId:
+            (extraData.gateway_payment_id as string) ||
+            (extraData.payment_reference as string) ||
+            (extraData.payment_order_id as string) ||
+            (paymentObj?.transactionId as string) ||
+            (paymentObj?.orderId as string),
+          paymentOrderRef:
             (extraData.payment_order_id as string) ||
             (extraData.payment_reference as string) ||
-            (extraData.gateway_payment_id as string),
-          paymentOrderRef:
-            (extraData.payment_order_id as string) || (extraData.payment_reference as string),
+            (paymentObj?.orderId as string),
           paymentMethod:
-            (extraData.payment_mode as string) || 'Online (Cashfree Payment Gateway)',
+            (extraData.payment_mode as string) ||
+            (paymentObj?.method as string) ||
+            'Online (Cashfree Payment Gateway)',
           paymentDate: new Date(),
           status: membership.status,
         })
@@ -957,9 +1277,9 @@ export class MembershipsService {
 
     const payment = (this.payments && typeof this.payments.findOne === 'function')
       ? await this.payments.findOne({
-          where: [{ membership_id: id }, ...(membership.user_id ? [{ user_id: membership.user_id }] : [])],
-          order: { created_at: 'DESC' },
-        })
+        where: [{ membership_id: id }, ...(membership.user_id ? [{ user_id: membership.user_id }] : [])],
+        order: { created_at: 'DESC' },
+      })
       : null;
 
     const enriched = this.enrichMembershipPaymentDetails(membership, payment);
@@ -1008,6 +1328,9 @@ export class MembershipsService {
     }
 
     if (membership) {
+      if (await this.isUserAdmin(userId)) {
+        membership.expiry_date = null;
+      }
       const payment = await this.payments.findOne({
         where: { membership_id: membership.id },
         order: { created_at: 'DESC' },
@@ -1086,6 +1409,28 @@ export class MembershipsService {
       membership.admin_notes = dto.admin_notes;
     }
 
+    if (dto.membership_position !== undefined) {
+      if (!isAdmin) {
+        throw new ForbiddenException({
+          message: 'Only authorized admins can assign or update membership positions',
+          code: 'FORBIDDEN_POSITION_ASSIGNMENT',
+        });
+      }
+      if (dto.membership_position && dto.membership_position.trim()) {
+        const normalized = normalizeMembershipPosition(dto.membership_position);
+        if (!normalized) {
+          throw new BadRequestException({
+            message: `Invalid membership position '${dto.membership_position}'. Must be one of the 25 official HRSJM positions.`,
+            code: 'INVALID_MEMBERSHIP_POSITION',
+            details: { position: dto.membership_position, allowed: MEMBERSHIP_POSITIONS },
+          });
+        }
+        membership.membership_position = normalized;
+      } else {
+        membership.membership_position = null;
+      }
+    }
+
     if (dto.kit_fulfillment !== undefined) {
       const appData = (membership.application_data || {}) as Record<string, any>;
       membership.application_data = {
@@ -1162,6 +1507,61 @@ export class MembershipsService {
     return this.enrichMembershipPaymentDetails(saved, saved.payment);
   }
 
+  getPositions() {
+    return MEMBERSHIP_POSITIONS_DATA;
+  }
+
+  async assignPosition(
+    id: string,
+    rawPosition: string,
+    actingUserId: string,
+    isAdmin = false,
+  ): Promise<MembershipEntity> {
+    if (!isAdmin) {
+      throw new ForbiddenException({
+        message: 'Only authorized admins can assign or update membership positions',
+        code: 'FORBIDDEN_POSITION_ASSIGNMENT',
+      });
+    }
+
+    const membership = await this.memberships.findOne({
+      where: { id },
+      relations: ['category', 'user'],
+    });
+
+    if (!membership) {
+      throw new NotFoundException({
+        message: 'Membership not found',
+        code: 'MEMBERSHIP_NOT_FOUND',
+        details: { id },
+      });
+    }
+
+    const normalized = normalizeMembershipPosition(rawPosition);
+    if (!normalized) {
+      throw new BadRequestException({
+        message: `Invalid membership position '${rawPosition}'. Must be one of the 25 official HRSJM positions.`,
+        code: 'INVALID_MEMBERSHIP_POSITION',
+        details: { position: rawPosition, allowed: MEMBERSHIP_POSITIONS },
+      });
+    }
+
+    membership.membership_position = normalized;
+    membership.updated_by = actingUserId;
+
+    const saved = await this.memberships.save(membership);
+
+    await this.audit.record({
+      event: 'membership.position_assigned',
+      actorId: actingUserId,
+      entityType: 'memberships',
+      entityId: saved.id,
+      metadata: { membership_position: normalized },
+    });
+
+    return this.enrichMembershipPaymentDetails(saved, saved.payment);
+  }
+
   async updateStatus(
     id: string,
     dto: UpdateMembershipStatusDto,
@@ -1196,7 +1596,44 @@ export class MembershipsService {
       membership.revoked_reason = dto.rejection_reason || dto.admin_notes || null;
     }
 
+    if (dto.membership_position !== undefined) {
+      if (dto.membership_position && dto.membership_position.trim()) {
+        const normalized = normalizeMembershipPosition(dto.membership_position);
+        if (!normalized) {
+          throw new BadRequestException({
+            message: `Invalid membership position '${dto.membership_position}'. Must be one of the 25 official HRSJM positions.`,
+            code: 'INVALID_MEMBERSHIP_POSITION',
+            details: { position: dto.membership_position, allowed: MEMBERSHIP_POSITIONS },
+          });
+        }
+        membership.membership_position = normalized;
+      } else {
+        membership.membership_position = null;
+      }
+    }
+
     if (dto.status === MembershipStatus.APPROVED || dto.status === MembershipStatus.ACTIVE) {
+      const isSeekerApp =
+        membership.membership_number?.startsWith('HRSJM-SEK') ||
+        (membership.application_data as any)?.type === 'DONATION_SEEKER' ||
+        (membership.application_data as any)?.membership_type === 'Donation Seeker';
+
+      if (!isSeekerApp) {
+        const assignedPos = membership.membership_position;
+        if (!assignedPos) {
+          throw new BadRequestException({
+            message: 'Position assignment is required before approving a membership application',
+            code: 'MEMBERSHIP_POSITION_REQUIRED',
+          });
+        }
+        if (!isValidMembershipPosition(assignedPos)) {
+          throw new BadRequestException({
+            message: `Invalid membership position '${assignedPos}'. Must be one of the 25 official HRSJM positions.`,
+            code: 'INVALID_MEMBERSHIP_POSITION',
+            details: { position: assignedPos, allowed: MEMBERSHIP_POSITIONS },
+          });
+        }
+      }
       const now = new Date();
       membership.approval_date = now;
       if (!membership.start_date) {
@@ -1505,14 +1942,243 @@ export class MembershipsService {
     actingUserId: string,
     isAdmin = false,
   ): Promise<{ membership_id: string; documents: unknown[] }> {
-    await this.getById(id, actingUserId, isAdmin);
-    const docs = await this.documentsService.findByRelatedEntity(
+    const membership = await this.getById(id, actingUserId, isAdmin);
+    const dbDocs = await this.documentsService.findByRelatedEntity(
       RelatedEntityType.MEMBERSHIP,
       id,
     );
+
+    const appData = (membership.application_data as Record<string, any>) || {};
+    const appDocs = Array.isArray(appData.documents) ? appData.documents : [];
+
+    const normalizeDocType = (name: string, fileName: string, path: string): string => {
+      const s = `${name} ${fileName} ${path}`.toLowerCase();
+      if (s.includes('signature') || s.includes('sign')) return 'SIGNATURE';
+      if (s.includes('payment') || s.includes('screenshot') || s.includes('receipt') || s.includes('utr') || s.includes('transaction')) return 'PAYMENT_SCREENSHOT';
+      if (s.includes('photograph') || s.includes('photo') || s.includes('avatar') || s.includes('profile')) return 'PHOTOGRAPH';
+      if (s.includes('aadhar') || s.includes('aadhaar') || s.includes('identity') || s.includes('id_proof') || s.includes('id-proof') || s.includes('pan') || s.includes('passport')) return 'AADHAAR_CARD';
+      if (s.includes('address') || s.includes('electricity') || s.includes('bill') || s.includes('rent') || s.includes('residence') || s.includes('domicile')) return 'ELECTRICITY_BILL';
+      if (s.includes('qualification') || s.includes('degree') || s.includes('marksheet') || s.includes('certificate') || s.includes('education')) return 'QUALIFICATION';
+      return name.toLowerCase().trim();
+    };
+
+    const virtualVerifications = (appData.document_verifications as Record<string, any>) || {};
+    const seenCategories = new Set<string>();
+    const seenPaths = new Set<string>();
+    const combined: any[] = [];
+
+    // Prioritize official documents recorded in DB
+    for (const d of dbDocs) {
+      const cat = normalizeDocType(d.document_name || '', d.file_name || '', d.storage_path || '');
+      const pathKey = (d.storage_path || d.file_name || '').toLowerCase().replace(/\\/g, '/').split('/').pop() || '';
+      seenCategories.add(cat);
+      if (pathKey) seenPaths.add(pathKey);
+      combined.push({
+        ...d,
+        document_slot: cat,
+        verification_status: d.verification_status || DocumentVerificationStatus.PENDING,
+        rejection_remarks: d.rejection_remarks || null,
+        reviewed_by: d.reviewed_by || null,
+        reviewed_at: d.reviewed_at || null,
+      });
+    }
+
+    // Only supplement with appDocs if category and filename are not already present
+    for (const doc of appDocs) {
+      const name = (doc.title || doc.name || doc.type || 'Membership Document').trim();
+      const rawUri = doc.fileUri || doc.uri || doc.url || doc.file_url || doc.storage_path || '';
+      const cat = normalizeDocType(name, doc.fileName || doc.file_name || '', rawUri);
+      const pathKey = (rawUri || doc.fileName || '').toLowerCase().replace(/\\/g, '/').split('/').pop() || '';
+
+      if (!seenCategories.has(cat) && (!pathKey || !seenPaths.has(pathKey))) {
+        seenCategories.add(cat);
+        if (pathKey) seenPaths.add(pathKey);
+        const normalizedStorage = rawUri.startsWith('uploads/') ? `/${rawUri}` : rawUri;
+        const docId = doc.id || `appdoc-${membership.id}-${cat.toLowerCase()}`;
+        const vState = virtualVerifications[docId] || {};
+
+        combined.push({
+          id: docId,
+          document_name: name,
+          document_slot: cat,
+          document_type: DocumentType.MEMBERSHIP_DOCUMENT,
+          file_name: doc.fileName || doc.file_name || `${name.replace(/[^a-zA-Z0-9]/g, '_')}.pdf`,
+          mime_type: doc.mimeType || (normalizedStorage.startsWith('data:image') ? 'image/jpeg' : 'application/pdf'),
+          file_size: typeof doc.fileSize === 'number' ? doc.fileSize : 1572864,
+          storage_path: normalizedStorage,
+          uri: normalizedStorage,
+          user_id: membership.user_id,
+          created_at: membership.created_at,
+          verification_status: vState.verification_status || doc.verification_status || DocumentVerificationStatus.PENDING,
+          rejection_remarks: vState.rejection_remarks ?? doc.rejection_remarks ?? null,
+          reviewed_by: vState.reviewed_by ?? null,
+          reviewed_at: vState.reviewed_at ?? null,
+        });
+      }
+    }
+
+    const avatarCandidate =
+      appData.avatar ||
+      appData.personal_details?.avatar ||
+      (membership.user as any)?.avatar;
+
+    if (avatarCandidate && !seenCategories.has('PHOTOGRAPH')) {
+      const normalizedAvatar = avatarCandidate.startsWith('uploads/') ? `/${avatarCandidate}` : avatarCandidate;
+      const avatarId = `avatar-${membership.id}`;
+      const vState = virtualVerifications[avatarId] || {};
+      combined.push({
+        id: avatarId,
+        document_name: 'Recent Passport Size Photograph',
+        document_slot: 'PHOTOGRAPH',
+        document_type: DocumentType.MEMBERSHIP_DOCUMENT,
+        file_name: 'applicant_photograph.jpg',
+        mime_type: 'image/jpeg',
+        file_size: 524288,
+        storage_path: normalizedAvatar,
+        uri: normalizedAvatar,
+        user_id: membership.user_id,
+        created_at: membership.created_at,
+        verification_status: vState.verification_status || DocumentVerificationStatus.PENDING,
+        rejection_remarks: vState.rejection_remarks ?? null,
+        reviewed_by: vState.reviewed_by ?? null,
+        reviewed_at: vState.reviewed_at ?? null,
+      });
+    }
+
     return {
       membership_id: id,
-      documents: docs,
+      documents: combined,
+    };
+  }
+
+  async verifyDocument(
+    membershipId: string,
+    docId: string,
+    dto: VerifyMembershipDocumentDto,
+    adminUserId: string,
+  ): Promise<{ membership_id: string; document_id: string; verification_status: string; rejection_remarks: string | null }> {
+    const membership = await this.memberships.findOne({ where: { id: membershipId } });
+    if (!membership) {
+      throw new NotFoundException('Membership application not found');
+    }
+
+    if (dto.status === 'REJECTED' && (!dto.rejection_remarks || !dto.rejection_remarks.trim())) {
+      throw new BadRequestException('Rejection remarks are required when rejecting a document.');
+    }
+
+    const remarks = dto.status === 'REJECTED' ? dto.rejection_remarks!.trim() : null;
+    const targetStatus =
+      dto.status === 'APPROVED'
+        ? DocumentVerificationStatus.APPROVED
+        : DocumentVerificationStatus.REJECTED;
+
+    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(docId);
+    if (isUuid) {
+      const updated = await this.documentsService.updateVerificationStatus(
+        docId,
+        targetStatus,
+        remarks,
+        adminUserId,
+      );
+      return {
+        membership_id: membershipId,
+        document_id: updated.id,
+        verification_status: updated.verification_status,
+        rejection_remarks: updated.rejection_remarks,
+      };
+    }
+
+    // Legacy virtual document (appdoc- / avatar-): store verification state in application_data.document_verifications
+    const appData = ((membership.application_data as Record<string, any>) || {});
+    const verifications = (appData.document_verifications as Record<string, any>) || {};
+    verifications[docId] = {
+      verification_status: targetStatus,
+      rejection_remarks: remarks,
+      reviewed_by: adminUserId,
+      reviewed_at: new Date().toISOString(),
+    };
+    membership.application_data = {
+      ...appData,
+      document_verifications: verifications,
+    };
+    await this.memberships.save(membership);
+
+    return {
+      membership_id: membershipId,
+      document_id: docId,
+      verification_status: targetStatus,
+      rejection_remarks: remarks,
+    };
+  }
+
+  async resubmitDocument(
+    membershipId: string,
+    docId: string,
+    dto: ResubmitMembershipDocumentDto,
+    actingUserId: string,
+    isAdmin = false,
+  ): Promise<{ membership_id: string; document: unknown }> {
+    const membership = await this.getById(membershipId, actingUserId, isAdmin);
+
+    const allowedExt = /\.(pdf|jpg|jpeg|png|webp)$/i;
+    const allowedMime = ['application/pdf', 'image/jpeg', 'image/jpg', 'image/png', 'image/webp'];
+    if (
+      (dto.mime_type && !allowedMime.includes(dto.mime_type.toLowerCase())) &&
+      !allowedExt.test(dto.file_name || '')
+    ) {
+      throw new BadRequestException('Only PDF, JPG, and PNG documents are supported.');
+    }
+
+    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(docId);
+    let docTitle = dto.document_name || 'Membership Document';
+
+    if (isUuid) {
+      try {
+        const existingDoc = await this.documentsService.getById(docId, actingUserId, isAdmin);
+        docTitle = dto.document_name || existingDoc.document_name;
+        await this.documentsService.archive(docId, actingUserId, isAdmin);
+      } catch {
+        // Ignore if already archived
+      }
+    } else {
+      // Clear virtual verification entry so resubmitted document starts as PENDING
+      const appData = ((membership.application_data as Record<string, any>) || {});
+      if (appData.document_verifications && appData.document_verifications[docId]) {
+        delete appData.document_verifications[docId];
+        membership.application_data = { ...appData };
+        await this.memberships.save(membership);
+      }
+    }
+
+    const userNumber =
+      'USER' +
+      (membership.user_id.replace(/\D/g, '').slice(-4) ||
+        membership.user_id.slice(0, 8).toUpperCase());
+    const appNumber =
+      membership.membership_number || `APP-${membership.id.slice(0, 8).toUpperCase()}`;
+
+    const savedDoc = await this.documentsService.saveDocumentToApplicationFolder({
+      userId: membership.user_id,
+      applicationNumber: appNumber,
+      userNumber,
+      documentName: docTitle,
+      documentType: DocumentType.MEMBERSHIP_DOCUMENT,
+      relatedEntityType: RelatedEntityType.MEMBERSHIP,
+      relatedEntityId: membership.id,
+      fileName: dto.file_name,
+      dataUriOrBuffer: dto.file_uri,
+      actingUserId,
+    });
+
+    return {
+      membership_id: membershipId,
+      document: savedDoc ?? {
+        id: docId,
+        document_name: docTitle,
+        file_name: dto.file_name,
+        verification_status: DocumentVerificationStatus.PENDING,
+        rejection_remarks: null,
+      },
     };
   }
 
@@ -1535,12 +2201,15 @@ export class MembershipsService {
 
   async getDigitalId(membershipNumber: string): Promise<Record<string, unknown>> {
     const membership = await this.findByMembershipNumber(membershipNumber);
+    const isAdmin = await this.isUserAdmin(membership.user_id);
+    const expiryDate = isAdmin ? null : membership.expiry_date;
     return {
       membershipNumber: membership.membership_number,
       category: membership.category ? { id: membership.category.id, name: membership.category.name, code: membership.category.code } : null,
       status: membership.status,
       startDate: membership.start_date,
-      expiryDate: membership.expiry_date,
+      expiryDate,
+      isLifetime: isAdmin || !expiryDate,
       memberName: membership.user?.full_name || 'Member',
       mobileNumber: membership.user?.mobile_number,
       email: membership.user?.email,
@@ -1625,15 +2294,29 @@ export class MembershipsService {
 
   async validateMembership(membershipNumber: string): Promise<Record<string, unknown>> {
     const membership = await this.findByMembershipNumber(membershipNumber);
-    const valid = this.isCurrentlyValid(membership);
+    const isAdmin = await this.isUserAdmin(membership.user_id);
+    const valid = isAdmin ? membership.status === MembershipStatus.ACTIVE : this.isCurrentlyValid(membership);
+    const expiryDate = isAdmin ? null : membership.expiry_date;
     return {
       valid,
       status: membership.status,
       category: membership.category?.name || 'Standard',
-      expiryDate: membership.expiry_date,
+      expiryDate,
+      isLifetime: isAdmin || !expiryDate,
       memberName: membership.user?.full_name || 'Member',
       checkedAt: new Date().toISOString(),
     };
+  }
+
+  private async isUserAdmin(userId: string): Promise<boolean> {
+    if (!userId) return false;
+    const userRoles = await this.dataSource
+      .getRepository(UserRoleEntity)
+      .find({ where: { user_id: userId }, relations: ['role'] });
+    return userRoles.some((ur) => {
+      const name = ur.role?.name?.toUpperCase();
+      return name === 'ADMIN' || name === 'SUPER_ADMIN';
+    });
   }
 
   async findByMembershipNumber(membershipNumber: string): Promise<MembershipEntity> {
@@ -1681,7 +2364,7 @@ export class MembershipsService {
         if (typeof appData === 'string') {
           try {
             appData = JSON.parse(appData);
-          } catch {}
+          } catch { }
         }
         const appVal = appData?.application_id || appData?.applicationId || appData?.membership_number;
         if (appVal && typeof appVal === 'string' && appVal.startsWith('HRSJM-') && !appVal.startsWith('HRSJM-SEK')) {
@@ -1967,7 +2650,7 @@ export class MembershipsService {
           payment_status: RenewalPaymentStatus.SUCCESS,
         },
       });
-    } catch {}
+    } catch { }
 
     const renewalSequence = pastRenewalsCount + 1;
     const renewalFee = renewalSequence === 1 ? 500 : renewalSequence === 2 ? 400 : 300;
@@ -1979,10 +2662,15 @@ export class MembershipsService {
       try {
         membership.referral_code = await this.generateUniqueReferralCode();
         await this.memberships.save(membership);
-      } catch {}
+      } catch { }
     }
 
-    const memberName = membership.user?.full_name || 'Registered Member';
+    const rawMemberName = membership.user?.full_name || 'Registered Member';
+    // Protect citizen privacy on public lookups: partially mask last name (e.g. "Mubasshir F*****")
+    const nameParts = rawMemberName.trim().split(/\s+/);
+    const memberName = nameParts.length === 1
+      ? (rawMemberName.length > 2 ? `${rawMemberName.slice(0, 2)}${'*'.repeat(Math.min(6, rawMemberName.length - 2))}` : rawMemberName)
+      : nameParts.map((part, idx) => (idx === 0 ? part : `${part.slice(0, 1)}${'*'.repeat(Math.max(3, part.length - 1))}`)).join(' ');
     const catName = membership.category?.name || 'General Membership';
 
     let statusMsg = '';

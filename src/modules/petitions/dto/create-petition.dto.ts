@@ -1,5 +1,4 @@
 import {
-  IsDateString,
   IsEnum,
   IsInt,
   IsNotEmpty,
@@ -8,73 +7,61 @@ import {
   MaxLength,
   Min,
 } from 'class-validator';
-import { Type } from 'class-transformer';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { PetitionStatus } from '../entities/petition.entity';
 
 export class CreatePetitionDto {
-  @ApiProperty({ description: 'Title of the petition / campaign' })
+  @ApiProperty({ example: 'Complaint Seeking Strict Legal Action Against Humiliation of Five Tribal Women in Balaghat, MP' })
   @IsString()
   @IsNotEmpty()
-  @MaxLength(255)
+  @MaxLength(300)
   title: string;
 
-  @ApiPropertyOptional({ description: 'URL slug' })
-  @IsString()
+  @ApiPropertyOptional({ example: '471-HRSJM-DEC-2026' })
   @IsOptional()
-  @MaxLength(255)
-  slug?: string;
-
-  @ApiPropertyOptional({ description: 'Reference number (e.g. 471-HRSJM-DEC-2026)' })
   @IsString()
-  @IsOptional()
   @MaxLength(100)
   reference_number?: string;
 
-  @ApiProperty({ description: 'Petition category', example: 'Tribal Rights' })
+  @ApiProperty({ example: 'Tribal Rights' })
   @IsString()
   @IsNotEmpty()
+  @MaxLength(100)
   category: string;
 
-  @ApiPropertyOptional({ description: 'Incident date (YYYY-MM-DD)' })
-  @IsString()
+  @ApiPropertyOptional({ example: '2026-12-15' })
   @IsOptional()
+  @IsString()
   incident_date?: string;
 
-  @ApiPropertyOptional({ description: 'Short summary / description' })
+  @ApiProperty({ example: 'Formal petition submitted to NHRC and State Authorities seeking immediate legal action.' })
   @IsString()
-  @IsOptional()
-  description?: string;
+  @IsNotEmpty()
+  description: string;
 
-  @ApiPropertyOptional({ description: 'Full petition body / legal content' })
-  @IsString()
+  @ApiPropertyOptional()
   @IsOptional()
+  @IsString()
   content?: string;
 
-  @ApiPropertyOptional({ description: 'Featured image URL' })
-  @IsString()
+  @ApiPropertyOptional()
   @IsOptional()
+  @IsString()
   featured_image_url?: string;
 
-  @ApiPropertyOptional({ description: 'Petition PDF URL' })
-  @IsString()
+  @ApiPropertyOptional()
   @IsOptional()
+  @IsString()
   petition_pdf_url?: string;
 
-  @ApiPropertyOptional({ enum: PetitionStatus, default: PetitionStatus.PUBLISHED })
-  @IsEnum(PetitionStatus)
+  @ApiPropertyOptional({ enum: PetitionStatus, default: PetitionStatus.DRAFT })
   @IsOptional()
+  @IsEnum(PetitionStatus)
   status?: PetitionStatus;
 
-  @ApiPropertyOptional({ description: 'Publish date (ISO 8601)' })
-  @IsDateString()
+  @ApiPropertyOptional({ default: 0 })
   @IsOptional()
-  published_at?: string;
-
-  @ApiPropertyOptional({ description: 'Number of pages in petition PDF', default: 1 })
   @IsInt()
-  @Min(1)
-  @IsOptional()
-  @Type(() => Number)
+  @Min(0)
   pages_count?: number;
 }

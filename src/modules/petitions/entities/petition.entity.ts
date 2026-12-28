@@ -1,39 +1,35 @@
-import {
-  Column,
-  Entity,
-  Index,
-} from 'typeorm';
+import { Column, Entity, Index, OneToMany } from 'typeorm';
 import { BaseEntity } from '../../../common/entities/base.entity';
+import { PetitionDocumentEntity } from './petition-document.entity';
 
 export enum PetitionStatus {
-  PUBLISHED = 'PUBLISHED',
   DRAFT = 'DRAFT',
+  PUBLISHED = 'PUBLISHED',
   ARCHIVED = 'ARCHIVED',
 }
 
 @Entity('petitions')
 @Index('idx_petitions_status', ['status'])
 @Index('idx_petitions_category', ['category'])
-@Index('idx_petitions_published_at', ['published_at'])
-@Index('idx_petitions_slug', ['slug'])
+@Index('idx_petitions_created_at', ['created_at'])
 export class PetitionEntity extends BaseEntity {
-  @Column({ type: 'varchar', length: 255 })
+  @Column({ type: 'varchar', length: 300 })
   title: string;
 
-  @Column({ type: 'varchar', length: 255, nullable: true })
+  @Column({ type: 'varchar', length: 320, nullable: true })
   slug: string | null;
 
-  @Column({ type: 'varchar', length: 100, nullable: true })
-  reference_number: string | null;
+  @Column({ type: 'varchar', length: 100 })
+  reference_number: string;
 
-  @Column({ type: 'varchar', length: 100, default: 'Tribal Rights' })
+  @Column({ type: 'varchar', length: 100 })
   category: string;
 
   @Column({ type: 'date', nullable: true })
   incident_date: string | null;
 
-  @Column({ type: 'text', nullable: true })
-  description: string | null;
+  @Column({ type: 'text' })
+  description: string;
 
   @Column({ type: 'text', nullable: true })
   content: string | null;
@@ -47,12 +43,12 @@ export class PetitionEntity extends BaseEntity {
   @Column({
     type: 'varchar',
     length: 30,
-    default: PetitionStatus.PUBLISHED,
+    default: PetitionStatus.DRAFT,
   })
   status: PetitionStatus;
 
-  @Column({ type: 'timestamptz', default: () => 'CURRENT_TIMESTAMP' })
-  published_at: Date;
+  @Column({ type: 'timestamptz', nullable: true })
+  published_at: Date | null;
 
   @Column({ type: 'integer', default: 0 })
   views_count: number;
@@ -60,6 +56,9 @@ export class PetitionEntity extends BaseEntity {
   @Column({ type: 'integer', default: 0 })
   shares_count: number;
 
-  @Column({ type: 'integer', default: 1 })
+  @Column({ type: 'integer', default: 0 })
   pages_count: number;
+
+  @OneToMany(() => PetitionDocumentEntity, (doc) => doc.petition)
+  documents?: PetitionDocumentEntity[];
 }

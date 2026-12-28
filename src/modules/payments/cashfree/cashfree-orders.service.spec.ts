@@ -46,6 +46,7 @@ describe('CashfreeOrdersService', () => {
       mockDonationPaymentsRepo,
       mockMembershipPaymentsRepo,
       mockTransactionsRepo,
+      {} as any,
       mockDataSource,
     );
   });
@@ -87,7 +88,7 @@ describe('CashfreeOrdersService', () => {
         user_id: 'user-1',
         payment_status: PaymentStatus.PENDING,
         amount: 500,
-        donation: { cause: 'Education', donor_name: 'John Doe', donor_email: 'john@example.com', donor_mobile: '70210578530' },
+        donation: { cause: 'Education', donor_name: 'John Doe', donor_email: 'john@example.com', donor_mobile: '7021057853' },
       });
       mockCashfreeService.createOrder.mockResolvedValue({
         order_id: 'hrsjm_don_test_1',

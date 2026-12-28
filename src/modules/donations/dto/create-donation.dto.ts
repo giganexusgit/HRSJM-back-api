@@ -77,8 +77,24 @@ export class CreateDonationDto {
   @MaxLength(50)
   source?: string;
 
+  @ApiPropertyOptional({ example: 'SUCCESS', description: 'Donation status: SUCCESS or PENDING' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(30)
+  status?: string;
+
   @ApiPropertyOptional({ description: 'User ID of authenticated donor' })
   @IsOptional()
   @IsString()
   user_id?: string;
+
+  @ApiPropertyOptional({ description: 'Event ID if donation is for a specific event' })
+  @IsOptional()
+  @IsString()
+  event_id?: string;
+
+  @ApiPropertyOptional({ description: 'Alias for event_id (camelCase)' })
+  @IsOptional()
+  @IsString()
+  eventId?: string;
 }

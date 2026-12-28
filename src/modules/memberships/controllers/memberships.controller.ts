@@ -10,6 +10,7 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
+import { Throttle } from '@nestjs/throttler';
 import {
   AuthenticatedRequest,
   JwtAuthGuard,
@@ -24,8 +25,11 @@ import { CreateMembershipDto } from '../dto/create-membership.dto';
 import { UpdateMembershipDto } from '../dto/update-membership.dto';
 import { ListMembershipsDto } from '../dto/list-memberships.dto';
 import { UpdateMembershipStatusDto } from '../dto/update-membership-status.dto';
+import { AssignMembershipPositionDto } from '../dto/assign-membership-position.dto';
 import { AdminResetPasswordDto } from '../dto/admin-reset-password.dto';
 import { KitFulfillmentDto } from '../dto/kit-fulfillment.dto';
+import { VerifyMembershipDocumentDto } from '../dto/verify-membership-document.dto';
+import { ResubmitMembershipDocumentDto } from '../dto/resubmit-membership-document.dto';
 import { OptionalJwtAuthGuard } from '../../../common/guards/optional-jwt-auth.guard';
 
 @ApiTags('memberships')
@@ -34,6 +38,7 @@ import { OptionalJwtAuthGuard } from '../../../common/guards/optional-jwt-auth.g
 export class MembershipsController {
   constructor(private readonly membershipsService: MembershipsService) {}
 
+  @Throttle({ default: { limit: 20, ttl: 60000 } })
   @Post(['memberships', 'memberships/apply'])
   @UseGuards(OptionalJwtAuthGuard)
   @ApiOperation({ summary: 'Apply for membership' })
@@ -72,6 +77,7 @@ export class MembershipsController {
     return this.membershipsService.getMyMembership(user.sub);
   }
 
+  @Throttle({ default: { limit: 15, ttl: 60000 } })
   @Get('memberships/check-duplicate')
   @ApiOperation({ summary: 'Check if mobile number or email already has an existing membership or account' })
   checkDuplicate(
@@ -81,6 +87,7 @@ export class MembershipsController {
     return this.membershipsService.checkDuplicate(email, phone);
   }
 
+  @Throttle({ default: { limit: 15, ttl: 60000 } })
   @Get('memberships/status-lookup')
   @ApiOperation({ summary: 'Public membership status and renewal verification lookup' })
   verifyStatus(@Query('query') query: string) {
@@ -93,6 +100,7 @@ export class MembershipsController {
     return this.membershipsService.getReferralTiers();
   }
 
+  @Throttle({ default: { limit: 20, ttl: 60000 } })
   @Get('memberships/referral/verify/:code')
   @ApiOperation({ summary: 'Verify a 6-digit referral code before applying' })
   verifyReferralCode(@Param('code') code: string) {
@@ -104,6 +112,12 @@ export class MembershipsController {
   @ApiOperation({ summary: 'Get my referral code, reward balance, and referred members list' })
   getMyReferrals(@AuthenticatedUser() user: { sub: string }) {
     return this.membershipsService.getMyReferralStats(user.sub);
+  }
+
+  @Get('memberships/positions')
+  @ApiOperation({ summary: 'Get list of official 25 membership positions' })
+  getPositions() {
+    return this.membershipsService.getPositions();
   }
 
   @Get('memberships/:id')
@@ -129,6 +143,20 @@ export class MembershipsController {
   ) {
     const isAdmin = req.user?.roles?.includes('ADMIN') ?? false;
     return this.membershipsService.update(id, dto, user.sub, isAdmin);
+  }
+
+  @Patch('memberships/:id/position')
+  @UseGuards(JwtAuthGuard, PermissionsGuard)
+  @RequirePermissions('membership.manage_status')
+  @ApiOperation({ summary: 'Assign or update membership position (admin)' })
+  assignPosition(
+    @Param('id') id: string,
+    @Body() dto: AssignMembershipPositionDto,
+    @AuthenticatedUser() user: { sub: string },
+    @Req() req: AuthenticatedRequest,
+  ) {
+    const isAdmin = req.user?.roles?.includes('ADMIN') ?? false;
+    return this.membershipsService.assignPosition(id, dto.membership_position, user.sub, isAdmin);
   }
 
   @Patch('memberships/:id/status')
@@ -177,6 +205,33 @@ export class MembershipsController {
   ) {
     const isAdmin = req.user?.roles?.includes('ADMIN') ?? false;
     return this.membershipsService.getDocuments(id, user.sub, isAdmin);
+  }
+
+  @Patch('memberships/:id/documents/:docId/verify')
+  @UseGuards(JwtAuthGuard, PermissionsGuard)
+  @RequirePermissions('membership.manage_status')
+  @ApiOperation({ summary: 'Approve or reject an individual membership document (admin)' })
+  verifyDocument(
+    @Param('id') id: string,
+    @Param('docId') docId: string,
+    @Body() dto: VerifyMembershipDocumentDto,
+    @AuthenticatedUser() user: { sub: string },
+  ) {
+    return this.membershipsService.verifyDocument(id, docId, dto, user.sub);
+  }
+
+  @Post('memberships/:id/documents/:docId/resubmit')
+  @UseGuards(JwtAuthGuard)
+  @ApiOperation({ summary: 'Replace / resubmit a membership document (owner or admin)' })
+  resubmitDocument(
+    @Param('id') id: string,
+    @Param('docId') docId: string,
+    @Body() dto: ResubmitMembershipDocumentDto,
+    @AuthenticatedUser() user: { sub: string },
+    @Req() req: AuthenticatedRequest,
+  ) {
+    const isAdmin = req.user?.roles?.includes('ADMIN') ?? false;
+    return this.membershipsService.resubmitDocument(id, docId, dto, user.sub, isAdmin);
   }
 
   @Get('memberships/:id/payment-history')

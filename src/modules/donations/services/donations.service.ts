@@ -23,6 +23,7 @@ import { AuditService } from '../../audit/services/audit.service';
 import { ReceiptEntryEntity } from '../../receipt-entries/entities/receipt-entry.entity';
 import { ReceiptStatus } from '../../receipt-entries/enums/receipt-entry.enums';
 import { UserEntity } from '../../users/entities/user.entity';
+import { EventEntity } from '../../events/entities/event.entity';
 import { NotificationsService } from '../../notifications/services/notifications.service';
 import { Optional } from '@nestjs/common';
 
@@ -64,10 +65,27 @@ export class DonationsService {
       } catch {}
     }
 
+    const targetEventId = dto.event_id || dto.eventId;
+    if (targetEventId && this.dataSource) {
+      try {
+        const eventsRepo = this.dataSource.getRepository(EventEntity);
+        const event = await eventsRepo.findOne({ where: { id: targetEventId } });
+        if (event && !event.is_donation_enabled) {
+          throw new BadRequestException(
+            `Donations are currently disabled for event "${event.title}".`,
+          );
+        }
+      } catch (err) {
+        if (err instanceof BadRequestException) throw err;
+      }
+    }
+
     const mobile = dbUserMobile || dto.donor_mobile || dto.mobile_number || '';
     const email = dbUserEmail || dto.donor_email || dto.email || null;
     const cause = dto.cause || dto.campaign || 'General Donation';
     const donorName = (dbUserName || dto.donor_name || 'HRSJM Donor').trim();
+
+    const status = (dto.status || '').toUpperCase() === 'SUCCESS' ? 'SUCCESS' : 'PENDING';
 
     const donation = this.donations.create({
       user_id: resolvedUserId,
@@ -76,9 +94,9 @@ export class DonationsService {
       donor_email: email ? email.trim().toLowerCase() : null,
       cause: cause.trim(),
       amount: dto.amount,
-      status: 'PENDING',
-      remark: dto.remark?.trim() || 'Donation from Website',
-      source: dto.source?.trim() || 'Website',
+      status,
+      remark: dto.remark?.trim() || 'Donation from Web App',
+      source: dto.source?.trim() || 'Web App',
       created_by: resolvedUserId,
       updated_by: resolvedUserId,
     });
@@ -127,6 +145,8 @@ export class DonationsService {
 
     if (dto.status) {
       qb.andWhere('donation.status = :status', { status: dto.status });
+    } else {
+      qb.andWhere('donation.status != :pendingStatus', { pendingStatus: 'PENDING' });
     }
 
     if (dto.source) {
@@ -154,7 +174,11 @@ export class DonationsService {
     };
   }
 
-  async getById(id: string): Promise<DonationEntity> {
+  async getById(
+    id: string,
+    isPrivileged = false,
+    actingUserId?: string,
+  ): Promise<DonationEntity> {
     const donation = await this.donations.findOne({ where: { id } });
     if (!donation) {
       throw new NotFoundException({
@@ -163,6 +187,21 @@ export class DonationsService {
         details: { id },
       });
     }
+
+    const isOwner = actingUserId && donation.user_id === actingUserId;
+    if (!isPrivileged && !isOwner) {
+      // Mask PII on public unauthenticated donation lookups
+      if (donation.donor_mobile) {
+        const m = donation.donor_mobile.trim();
+        donation.donor_mobile =
+          m.length >= 10 ? `${m.slice(0, 2)}******${m.slice(-2)}` : '******';
+      }
+      if (donation.donor_email) {
+        const parts = donation.donor_email.split('@');
+        donation.donor_email = `${parts[0].slice(0, 1)}***@${parts[1] || ''}`;
+      }
+    }
+
     return donation;
   }
 

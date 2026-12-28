@@ -42,6 +42,15 @@ export class UsersController {
     private readonly usersService: UsersService,
   ) {}
 
+  /** Declared before ':id' routes so 'me' is never captured as an id. */
+  @Delete('me')
+  @ApiOperation({
+    summary: 'Delete the currently authenticated user account and personal data',
+  })
+  deleteMe(@AuthenticatedUser() user: { sub: string }) {
+    return this.usersService.deleteMyAccount(user.sub);
+  }
+
   /** Declared before ':id' routes so 'me/permissions' is never captured as an id. */
   @Get('me/permissions')
   @ApiOperation({
@@ -98,6 +107,16 @@ export class UsersController {
     @AuthenticatedUser() actingUser: { sub: string },
   ) {
     return this.usersAdmin.updateUserStatus(id, dto, actingUser.sub);
+  }
+
+  @Delete(':id')
+  @RequirePermissions('user.manage_status')
+  @ApiOperation({ summary: 'Delete a user (soft delete) (admin)' })
+  deleteUser(
+    @Param('id') id: string,
+    @AuthenticatedUser() actingUser: { sub: string },
+  ) {
+    return this.usersAdmin.deleteUser(id, actingUser.sub);
   }
 
   @Post(':id/reset-password')

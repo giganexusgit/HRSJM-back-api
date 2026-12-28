@@ -1,3 +1,4 @@
+import { randomBytes } from 'crypto';
 import {
   BadRequestException,
   ForbiddenException,
@@ -20,9 +21,12 @@ import { ReceiptEntity } from '../../membership-payments/entities/receipt.entity
 import { MembershipPaymentsService } from '../../membership-payments/services/membership-payments.service';
 import { CashfreeService } from './cashfree.service';
 import { CreateCashfreeOrderDto } from './dto/create-cashfree-order.dto';
+import { CreateCashfreeSubscriptionDto } from './dto/create-cashfree-subscription.dto';
+import { SubscriptionEntity } from './entities/subscription.entity';
 import { RenewalRequestEntity } from '../../renewals/entities/renewal-request.entity';
 import { RenewalCalculationService } from '../../renewals/services/renewal-calculation.service';
 import { UserEntity } from '../../users/entities/user.entity';
+import { EventEntity } from '../../events/entities/event.entity';
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 function toValidUuid(val?: string | null): string | undefined {
@@ -32,6 +36,14 @@ function toValidUuid(val?: string | null): string | undefined {
 @Injectable()
 export class CashfreeOrdersService {
   private readonly logger = new Logger(CashfreeOrdersService.name);
+  private readonly verifyLocks = new Map<string, Promise<any>>();
+
+  private buildUniqueOrderId(prefix: string, ref: string): string {
+    const cleanRef = ref.replace(/[^a-zA-Z0-9]/g, '').slice(0, 14);
+    const ts = Date.now().toString(36);
+    const rand = randomBytes(3).toString('hex');
+    return `${prefix}_${cleanRef}_${ts}${rand}`.slice(0, 45);
+  }
 
   private async getDbUser(userId?: string | null): Promise<UserEntity | null> {
     const validId = toValidUuid(userId);
@@ -55,6 +67,8 @@ export class CashfreeOrdersService {
     private readonly membershipPaymentsRepo: Repository<MembershipPaymentEntity>,
     @InjectRepository(PaymentTransactionEntity)
     private readonly transactionsRepo: Repository<PaymentTransactionEntity>,
+    @InjectRepository(SubscriptionEntity)
+    private readonly subscriptionsRepo: Repository<SubscriptionEntity>,
     private readonly dataSource: DataSource,
     @Optional()
     @InjectRepository(DonationEntity)
@@ -182,15 +196,36 @@ export class CashfreeOrdersService {
 
       const donationsRepo = this.getDonationsRepo();
       if (donationsRepo) {
+        if (dto.event_id && this.dataSource) {
+          try {
+            const eventsRepo = this.dataSource.getRepository(EventEntity);
+            const ev = await eventsRepo.findOne({ where: { id: dto.event_id } });
+            if (ev && !ev.is_donation_enabled) {
+              throw new BadRequestException(
+                `Donations are currently disabled for event "${ev.title}".`,
+              );
+            }
+          } catch (err: any) {
+            if (err instanceof BadRequestException) throw err;
+          }
+        }
+
         const dbUser = await this.getDbUser(validActingUserId);
+        const remarkParts: string[] = [];
+        if (dto.event_id) remarkParts.push(`Event ID: ${dto.event_id}`);
+        if (dto.pan_number) remarkParts.push(`80G PAN: ${dto.pan_number}`);
+        const finalRemark = remarkParts.length > 0 ? remarkParts.join(' | ') : 'Donation from Website';
+
         const newDonation = donationsRepo.create({
+          user_id: validActingUserId,
           donor_name: dbUser?.full_name || dto.customer_name || 'Kind Citizen',
           donor_mobile: dbUser?.mobile_number || dto.customer_phone || '',
           donor_email: dbUser?.email || dto.customer_email || null,
-          cause: dto.order_note || 'General Support & Human Rights Protection',
+          cause: dto.order_note || (dto.event_id ? `Event Donation: ${dto.event_id}` : 'General Support & Human Rights Protection'),
           amount: donationAmount,
           status: 'PENDING',
-          remark: 'Donation from Website',
+          remark: finalRemark,
+          source: dto.event_id ? 'Event' : 'Website',
           created_by: validActingUserId,
           updated_by: validActingUserId,
         });
@@ -228,12 +263,12 @@ export class CashfreeOrdersService {
 
     const orderAmount = Number(dto.amount !== undefined && dto.amount > 0 ? dto.amount : payment.amount);
     // Cashfree order_id max length is 45 chars
-    const orderId = `hrsjm_don_${payment.id.replace(/-/g, '').slice(0, 16)}_${Date.now().toString(36)}`;
+    const orderId = this.buildUniqueOrderId('hrsjm_don', payment.id);
 
     // Prioritize mobile number fetched from current user's database record
     const rawPhone = dbUser?.mobile_number || dto.customer_phone || payment.donation?.donor_mobile || '';
     const cleanPhone = rawPhone.replace(/\D/g, '').slice(-10);
-    const customerPhone = cleanPhone.length === 10 ? cleanPhone : '70210578530';
+    const customerPhone = cleanPhone.length === 10 ? cleanPhone : '7021057853';
 
     const customerId = (payment.user_id || safeActingUuid || payment.id).replace(/-/g, '').slice(0, 45);
     const rawName = dbUser?.full_name || dto.customer_name || payment.donation?.donor_name || 'HRSJM Donor';
@@ -428,12 +463,12 @@ export class CashfreeOrdersService {
       const orderAmount = renewalQuote
         ? renewalQuote.total_payable
         : Number(dto.amount !== undefined && dto.amount > 0 ? dto.amount : payment.amount);
-      const orderId = `hrsjm_mem_${payment.id.replace(/-/g, '').slice(0, 16)}_${Date.now().toString(36)}`;
+      const orderId = this.buildUniqueOrderId('hrsjm_mem', payment.id);
 
       // Prioritize mobile number fetched from current user's database record
       const rawPhone = dbUser?.mobile_number || dto.customer_phone || payment.user?.mobile_number || '';
       const cleanPhone = rawPhone.replace(/\D/g, '').slice(-10);
-      const customerPhone = cleanPhone.length === 10 ? cleanPhone : '70210578530';
+      const customerPhone = cleanPhone.length === 10 ? cleanPhone : '7021057853';
 
       const customerId = (payment.user_id || safeActingUuid || validActingUserId || 'applicant').replace(/-/g, '').slice(0, 45);
       const rawName = dbUser?.full_name || dto.customer_name || payment.user?.full_name || 'HRSJM Member';
@@ -502,11 +537,11 @@ export class CashfreeOrdersService {
     }
 
     const safeRef = (dto.reference_id || `reg_${Date.now()}`).replace(/[^a-zA-Z0-9]/g, '').slice(0, 14);
-    const orderId = `hrsjm_mem_${safeRef}_${Date.now().toString(36)}`;
+    const orderId = this.buildUniqueOrderId('hrsjm_mem', safeRef);
 
     const rawPhone = dto.customer_phone || '';
     const cleanPhone = rawPhone.replace(/\D/g, '').slice(-10);
-    const customerPhone = cleanPhone.length === 10 ? cleanPhone : '70210578530';
+    const customerPhone = cleanPhone.length === 10 ? cleanPhone : '7021057853';
 
     const customerId = (validActingUserId || `cust_${Date.now()}`).replace(/-/g, '').slice(0, 45);
     const customerName = (dto.customer_name || 'HRSJM Member Applicant').replace(/[^a-zA-Z0-9 ]/g, ' ').slice(0, 50).trim() || 'HRSJM Member Applicant';
@@ -550,13 +585,67 @@ export class CashfreeOrdersService {
   }
 
   async verifyOrder(orderId: string, actingUserId?: string) {
+    const existingLock = this.verifyLocks.get(orderId);
+    if (existingLock) {
+      return existingLock;
+    }
+
+    const runPromise = this.verifyOrderInternal(orderId, actingUserId).finally(() => {
+      this.verifyLocks.delete(orderId);
+    });
+    this.verifyLocks.set(orderId, runPromise);
+    return runPromise;
+  }
+
+  private async verifyOrderInternal(orderId: string, actingUserId?: string) {
     const validActingUserId = this.toValidUuidOrNull(actingUserId);
 
     // 1. Identify which payment belongs to this orderId
-    const donationPayment = await this.donationPaymentsRepo.findOne({
+    let donationPayment = await this.donationPaymentsRepo.findOne({
       where: { gateway_order_id: orderId },
       relations: ['donation'],
     });
+
+    // Fallback: If donation payment not found by gateway_order_id, resolve by orderId prefix/reference
+    if (!donationPayment && orderId.startsWith('hrsjm_don_')) {
+      const parts = orderId.split('_');
+      const cleanRef = parts[2] || '';
+      if (cleanRef.length >= 8) {
+        donationPayment = await this.donationPaymentsRepo
+          .createQueryBuilder('dp')
+          .leftJoinAndSelect('dp.donation', 'donation')
+          .where('REPLACE(dp.id, "-", "") LIKE :ref', { ref: `${cleanRef}%` })
+          .orWhere('REPLACE(dp.donation_id, "-", "") LIKE :ref', { ref: `${cleanRef}%` })
+          .orderBy('dp.created_at', 'DESC')
+          .getOne();
+
+        if (donationPayment) {
+          donationPayment.gateway_order_id = orderId;
+          await this.donationPaymentsRepo.save(donationPayment);
+        } else {
+          const donationsRepo = this.getDonationsRepo();
+          if (donationsRepo) {
+            const donation = await donationsRepo
+              .createQueryBuilder('d')
+              .where('REPLACE(d.id, "-", "") LIKE :ref', { ref: `${cleanRef}%` })
+              .getOne();
+
+            if (donation) {
+              donationPayment = this.donationPaymentsRepo.create({
+                donation_id: donation.id,
+                user_id: donation.user_id,
+                amount: donation.amount,
+                payment_method: 'CASHFREE',
+                payment_status: PaymentStatus.PENDING,
+                gateway_order_id: orderId,
+              });
+              donationPayment = await this.donationPaymentsRepo.save(donationPayment);
+              donationPayment.donation = donation;
+            }
+          }
+        }
+      }
+    }
 
     const membershipPayment = !donationPayment
       ? await this.membershipPaymentsRepo.findOne({
@@ -591,7 +680,40 @@ export class CashfreeOrdersService {
                 } as any)
               : null);
 
-          if (successfulAttempt) {
+          if (successfulAttempt && (orderId.startsWith('hrsjm_don_') || String(cfOrder.order_note || '').toLowerCase().includes('donation'))) {
+            const donationsRepo = this.getDonationsRepo();
+            const donorName = (cfOrder.customer_details as any)?.customer_name || 'Website Donor';
+            const donorPhone = (cfOrder.customer_details as any)?.customer_phone || '';
+            const donorEmail = (cfOrder.customer_details as any)?.customer_email || null;
+            const amount = Number(successfulAttempt.payment_amount || cfOrder.order_amount || 0);
+
+            let donation: DonationEntity | null = null;
+            if (donationsRepo) {
+              donation = donationsRepo.create({
+                donor_name: donorName,
+                donor_mobile: donorPhone,
+                donor_email: donorEmail,
+                cause: String(cfOrder.order_note || 'General Support & Human Rights Protection'),
+                amount,
+                status: 'PENDING',
+                remark: 'Donation verified via Cashfree direct order',
+                source: 'Website',
+              });
+              donation = await donationsRepo.save(donation);
+            }
+
+            donationPayment = this.donationPaymentsRepo.create({
+              donation_id: donation?.id,
+              amount,
+              payment_method: 'CASHFREE',
+              payment_status: PaymentStatus.PENDING,
+              gateway_order_id: orderId,
+            });
+            donationPayment = await this.donationPaymentsRepo.save(donationPayment);
+            if (donation) {
+              donationPayment.donation = donation;
+            }
+          } else if (successfulAttempt) {
             const newTx = this.transactionsRepo.create({
               gateway_name: 'CASHFREE',
               gateway_order_id: orderId,
@@ -635,15 +757,17 @@ export class CashfreeOrdersService {
     if (payment && payment.payment_status === PaymentStatus.SUCCESS) {
       let receipt: any = null;
       try {
-        const receiptsRepo = this.dataSource.getRepository(ReceiptEntity);
-        if (isDonation) {
-          receipt = await receiptsRepo.findOne({
-            where: { donation_payment_id: payment.id },
-          });
-        } else {
-          receipt = (payment as any).receipt || (await receiptsRepo.findOne({
-            where: { membership_payment_id: payment.id },
-          }));
+        const receiptsRepo = this.dataSource?.getRepository ? this.dataSource.getRepository(ReceiptEntity) : null;
+        if (receiptsRepo) {
+          if (isDonation) {
+            receipt = await receiptsRepo.findOne({
+              where: { donation_payment_id: payment.id },
+            });
+          } else {
+            receipt = (payment as any).receipt || (await receiptsRepo.findOne({
+              where: { membership_payment_id: payment.id },
+            }));
+          }
         }
       } catch (receiptLookupErr) {
         this.logger.warn(`Could not lookup receipt for already verified payment ${payment.id}: ${receiptLookupErr}`);
@@ -718,6 +842,27 @@ export class CashfreeOrdersService {
 
     if (!successfulAttempt) {
       const latestAttempt = attempts.length > 0 ? attempts[attempts.length - 1] : null;
+
+      // In-flight / Pending check: do not prematurely fail when bank response is delayed or Cashfree is temporarily unreachable
+      const isPending =
+        !cfOrder ||
+        attempts.some((att: any) => att.payment_status === 'PENDING') ||
+        (latestAttempt && latestAttempt.payment_status === 'PENDING') ||
+        (!latestAttempt && cfOrder?.order_status === 'ACTIVE') ||
+        (cfOrder?.order_status === 'ACTIVE' && latestAttempt?.payment_status !== 'FAILED');
+
+      if (isPending) {
+        this.logger.log(`Verification for order ${orderId}: payment is currently in-flight or awaiting bank authorization. Maintaining PENDING status.`);
+        return {
+          status: 'PENDING',
+          message: 'Payment is currently in progress or awaiting bank authorization',
+          order_id: orderId,
+          attempts_count: attempts.length,
+          latest_status: (latestAttempt?.payment_status as string) || cfOrder?.order_status || 'PENDING',
+          latest_message: (latestAttempt as any)?.payment_message || 'Payment authorization in progress',
+        };
+      }
+
       const failureReason =
         (latestAttempt as any)?.payment_message ||
         (cfOrder?.order_status === 'EXPIRED'
@@ -726,7 +871,7 @@ export class CashfreeOrdersService {
           ? 'Payment session terminated'
           : 'Payment cancelled or not completed on Cashfree');
 
-      this.logger.warn(`Verification for order ${orderId}: no SUCCESS confirmed. Updating status to FAILED.`);
+      this.logger.warn(`Verification for order ${orderId}: no SUCCESS confirmed and not in-flight. Updating status to FAILED.`);
 
       if (isDonation && donationPayment) {
         donationPayment.payment_status = PaymentStatus.FAILED;
@@ -788,8 +933,7 @@ export class CashfreeOrdersService {
     }
 
     // 4. Delegate atomically to the verified service contract with webhook concurrency resilience
-    const fallbackActorId = '6b481b29-d4ec-4bad-8bde-4e21d8bb2d26';
-    const actorId = validActingUserId || this.toValidUuidOrNull(payment!.user_id) || fallbackActorId;
+    const actorId = validActingUserId || this.toValidUuidOrNull(payment!.user_id) || undefined;
 
     if (isDonation) {
       let verifyResult: any;
@@ -853,6 +997,8 @@ export class CashfreeOrdersService {
       };
     } else {
       let verifyResult: any;
+      const membershipActorId =
+        actorId || payment!.user_id || (payment as any)?.membership?.user_id || '94c15586-19b1-4968-9b70-aa50009b201c';
       try {
         verifyResult = await this.membershipPaymentsService.verify(
           payment!.id,
@@ -862,7 +1008,7 @@ export class CashfreeOrdersService {
             gateway_signature: String(successfulAttempt.payment_time || 'CASHFREE_VERIFIED'),
             gateway_payload: successfulAttempt as Record<string, unknown>,
           },
-          actorId,
+          membershipActorId,
           true,
         );
       } catch (verifyErr: any) {
@@ -917,13 +1063,208 @@ export class CashfreeOrdersService {
       (dataObj.order_id as string) ||
       (payload.order_id as string);
 
+    // Check if this is a subscription webhook
+    const subObj =
+      (dataObj?.subscription as Record<string, unknown>) ||
+      (payload?.subscription as Record<string, unknown>) ||
+      {};
+    const subscriptionId =
+      (subObj.subscription_id as string) ||
+      (dataObj.subscription_id as string) ||
+      (payload.subscription_id as string) ||
+      (payload.sub_id as string);
+
+    if (subscriptionId && !orderId) {
+      this.logger.log(`Processing Cashfree webhook for subscription_id: ${subscriptionId}`);
+      try {
+        const subResult = await this.getSubscriptionStatus(subscriptionId);
+        return { received: true, subscription: subResult };
+      } catch (err: any) {
+        this.logger.warn(`Failed to process subscription webhook: ${err?.message}`);
+        return { received: true, error: err?.message };
+      }
+    }
+
     if (!orderId) {
-      this.logger.warn(`Cashfree webhook received with no detectable order_id: ${JSON.stringify(payload)}`);
-      return { received: true, ignored: true, reason: 'missing_order_id' };
+      this.logger.warn(`Cashfree webhook received with no detectable order_id or subscription_id: ${JSON.stringify(payload)}`);
+      return { received: true, ignored: true, reason: 'missing_id' };
     }
 
     this.logger.log(`Processing Cashfree webhook for order_id: ${orderId}`);
     const result = await this.verifyOrder(orderId);
     return { received: true, ...result };
+  }
+
+  /**
+   * Create a recurring AutoPay subscription in Cashfree
+   */
+  async createSubscription(
+    dto: CreateCashfreeSubscriptionDto,
+    actingUserId?: string,
+  ) {
+    const validActingUserId = this.toValidUuidOrNull(actingUserId) || this.toValidUuidOrNull(dto.user_id);
+    const dbUser = await this.getDbUser(validActingUserId);
+
+    const amount = Number(dto.amount);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      throw new BadRequestException('Subscription requires a valid positive recurring amount');
+    }
+
+    const frequency = dto.frequency || 'MONTHLY';
+    const purpose = (dto.purpose || 'donation').toUpperCase() as 'DONATION' | 'MEMBERSHIP';
+
+    const customerName = (dbUser?.full_name || dto.customer_name || 'HRSJM Supporter')
+      .replace(/[^a-zA-Z0-9 ]/g, ' ')
+      .slice(0, 100)
+      .trim();
+    const rawPhone = dbUser?.mobile_number || dto.customer_phone || '';
+    const cleanPhone = rawPhone.replace(/\D/g, '').slice(-10);
+    const customerPhone = cleanPhone.length === 10 ? cleanPhone : '9876543210';
+    const customerEmail = (dbUser?.email || dto.customer_email || 'donor@hrsjm.org').toLowerCase().trim();
+    const customerId = (validActingUserId || `cust_${Date.now()}`).replace(/-/g, '').slice(0, 45);
+
+    // Subscription ID (Cashfree requires <= 45 chars alphanumeric/underscore/hyphen)
+    const subPrefix = purpose === 'MEMBERSHIP' ? 'sub_mem' : 'sub_don';
+    const subscriptionId = `${subPrefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+
+    const maxAmount = Number(dto.max_amount || Math.max(amount * 2, 5000));
+    const planName = `HRSJM_${frequency}_${Math.round(amount)}`;
+
+    const cfSub = await this.cashfreeService.createSubscription({
+      subscriptionId,
+      amount,
+      maxAmount,
+      customerId,
+      customerName,
+      customerPhone,
+      customerEmail,
+      frequency,
+      planName,
+      planNote: dto.plan_note || `${frequency} Recurring ${purpose === 'DONATION' ? 'Donation' : 'Membership'} - HRSJM`,
+      authAmount: 1,
+      returnUrl: dto.return_url,
+    });
+
+    const subscription = this.subscriptionsRepo.create({
+      user_id: validActingUserId,
+      subscription_id: subscriptionId,
+      subscription_session_id: cfSub.subscription_session_id || null,
+      purpose,
+      reference_id: dto.reference_id || null,
+      customer_name: customerName,
+      customer_email: customerEmail,
+      customer_phone: customerPhone,
+      plan_name: planName,
+      plan_type: 'PERIODIC',
+      frequency,
+      currency: 'INR',
+      amount,
+      max_amount: maxAmount,
+      auth_amount: 1,
+      status: 'INITIALIZED',
+      payment_methods: ['upi', 'card', 'enach'],
+      raw_details: cfSub as any,
+      metadata: {
+        event_id: dto.event_id || null,
+        pan_number: dto.pan_number || null,
+        plan_note: dto.plan_note || null,
+        sandbox_profile_inactive: (cfSub as any)?.sandbox_profile_inactive || false,
+      },
+    });
+
+    const saved = await this.subscriptionsRepo.save(subscription);
+
+    return {
+      success: true,
+      subscription_id: saved.subscription_id,
+      subscription_session_id: saved.subscription_session_id,
+      amount: saved.amount,
+      currency: saved.currency,
+      frequency: saved.frequency,
+      purpose: saved.purpose,
+      status: saved.status,
+      sandbox_profile_inactive: (cfSub as any)?.sandbox_profile_inactive || false,
+    };
+  }
+
+  /**
+   * Get subscription status and synchronize with Cashfree
+   */
+  async getSubscriptionStatus(subscriptionId: string, actingUserId?: string) {
+    const sub = await this.subscriptionsRepo.findOne({
+      where: { subscription_id: subscriptionId },
+    });
+
+    if (!sub) {
+      throw new NotFoundException(`Subscription ${subscriptionId} not found`);
+    }
+
+    const safeActingUuid = this.toValidUuidOrNull(actingUserId);
+    if (sub.user_id && safeActingUuid && sub.user_id !== safeActingUuid) {
+      throw new ForbiddenException('You do not own this subscription');
+    }
+
+    try {
+      const cfSub = await this.cashfreeService.getSubscription(subscriptionId);
+      const cfStatus = (cfSub.subscription_status || '').toUpperCase();
+      if (cfStatus && cfStatus !== sub.status) {
+        if (
+          ['ACTIVE', 'INITIALIZED', 'BANK_APPROVAL_PENDING', 'ON_HOLD', 'CANCELLED', 'COMPLETED'].includes(
+            cfStatus,
+          )
+        ) {
+          sub.status = cfStatus as any;
+          sub.raw_details = cfSub as any;
+          await this.subscriptionsRepo.save(sub);
+        }
+      }
+    } catch (err: any) {
+      this.logger.warn(`Could not sync subscription ${subscriptionId} from Cashfree: ${err?.message}`);
+    }
+
+    return {
+      success: true,
+      subscription_id: sub.subscription_id,
+      status: sub.status,
+      amount: sub.amount,
+      frequency: sub.frequency,
+      purpose: sub.purpose,
+      customer_name: sub.customer_name,
+      customer_email: sub.customer_email,
+      created_at: sub.created_at,
+    };
+  }
+
+  /**
+   * Cancel an active AutoPay subscription
+   */
+  async cancelSubscription(subscriptionId: string, actingUserId?: string) {
+    const sub = await this.subscriptionsRepo.findOne({
+      where: { subscription_id: subscriptionId },
+    });
+
+    if (!sub) {
+      throw new NotFoundException(`Subscription ${subscriptionId} not found`);
+    }
+
+    const safeActingUuid = this.toValidUuidOrNull(actingUserId);
+    if (sub.user_id && safeActingUuid && sub.user_id !== safeActingUuid) {
+      throw new ForbiddenException('You do not have permission to cancel this subscription');
+    }
+
+    try {
+      await this.cashfreeService.cancelSubscription(subscriptionId);
+    } catch (err: any) {
+      this.logger.warn(`Cashfree cancel subscription notice: ${err?.message}`);
+    }
+    sub.status = 'CANCELLED';
+    await this.subscriptionsRepo.save(sub);
+
+    return {
+      success: true,
+      message: 'Subscription cancelled successfully',
+      subscription_id: subscriptionId,
+      status: 'CANCELLED',
+    };
   }
 }

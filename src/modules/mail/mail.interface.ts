@@ -8,11 +8,14 @@ export interface SendMailOptions {
   cc?: string | string[];
   bcc?: string | string[];
   attachments?: any[];
+  noLogoAttachment?: boolean;
 }
 
 export interface DonationThankYouMailPayload {
+  donationId?: string;
   donorName: string;
   donorEmail: string;
+  donorPan?: string;
   amount: number;
   currency?: string;
   receiptNumber: string;
@@ -118,6 +121,7 @@ export interface PasswordChangedNoticeMailPayload {
 }
 
 export interface ContactInquiryMailPayload {
+  formName?: string;
   senderName: string;
   senderEmail: string;
   senderPhone?: string;
@@ -125,6 +129,19 @@ export interface ContactInquiryMailPayload {
   message: string;
   inquiryRef?: string;
   submittedAt?: Date | string;
+  metadata?: Record<string, any>;
+}
+
+export interface CentralizedWebsiteNotificationPayload {
+  formName: string;
+  submitterName: string;
+  submitterEmail: string;
+  submitterPhone?: string;
+  subject?: string;
+  message: string;
+  referenceId?: string;
+  submittedAt?: Date | string;
+  metadata?: Record<string, any>;
 }
 
 
