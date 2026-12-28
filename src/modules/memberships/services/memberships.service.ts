@@ -2320,10 +2320,27 @@ export class MembershipsService {
   }
 
   async findByMembershipNumber(membershipNumber: string): Promise<MembershipEntity> {
-    const membership = await this.memberships.findOne({
-      where: { membership_number: membershipNumber },
-      relations: ['category', 'user'],
-    });
+    const clean = (membershipNumber || '').trim();
+    const isUuid =
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(clean);
+
+    let membership: MembershipEntity | null = null;
+    if (isUuid) {
+      membership = await this.memberships.findOne({
+        where: [{ id: clean }, { user_id: clean }],
+        relations: ['category', 'user'],
+        order: { created_at: 'DESC' },
+      });
+    } else if (clean) {
+      membership = await this.memberships
+        .createQueryBuilder('m')
+        .leftJoinAndSelect('m.category', 'category')
+        .leftJoinAndSelect('m.user', 'user')
+        .where('LOWER(m.membership_number) = LOWER(:num)', { num: clean })
+        .orderBy('m.created_at', 'DESC')
+        .getOne();
+    }
+
     if (!membership) {
       throw new NotFoundException({
         message: `Membership ${membershipNumber} not found`,
