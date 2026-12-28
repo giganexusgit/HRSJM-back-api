@@ -28,6 +28,16 @@ export class MembershipEntity extends BaseEntity {
   @Column({ type: 'varchar', length: 10, nullable: true })
   referral_code: string | null;
 
+  @Index('uq_memberships_qr_token', { unique: true })
+  @Column({ type: 'varchar', length: 64, nullable: true })
+  qr_token: string | null;
+
+  @Column({ type: 'timestamptz', nullable: true })
+  revoked_at: Date | null;
+
+  @Column({ type: 'text', nullable: true })
+  revoked_reason: string | null;
+
   @Index('idx_memberships_referred_by_id')
   @Column({ type: 'uuid', nullable: true })
   referred_by_id: string | null;

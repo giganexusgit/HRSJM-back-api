@@ -1187,6 +1187,15 @@ export class MembershipsService {
       membership.admin_notes = dto.admin_notes;
     }
 
+    if (
+      dto.status === MembershipStatus.REVOKED ||
+      dto.status === MembershipStatus.SUSPENDED ||
+      dto.status === MembershipStatus.CANCELLED
+    ) {
+      membership.revoked_at = new Date();
+      membership.revoked_reason = dto.rejection_reason || dto.admin_notes || null;
+    }
+
     if (dto.status === MembershipStatus.APPROVED || dto.status === MembershipStatus.ACTIVE) {
       const now = new Date();
       membership.approval_date = now;
@@ -1211,6 +1220,11 @@ export class MembershipsService {
       if (!membership.referral_code) {
         membership.referral_code = await this.generateUniqueReferralCode();
       }
+      if (!membership.qr_token) {
+        membership.qr_token = randomBytes(24).toString('base64url');
+      }
+      membership.revoked_at = null;
+      membership.revoked_reason = null;
       membership.rejection_reason = null;
 
       // Reactivate user in users table if previously deactivated
@@ -1531,6 +1545,81 @@ export class MembershipsService {
       mobileNumber: membership.user?.mobile_number,
       email: membership.user?.email,
       personalDetails: (membership.application_data as Record<string, unknown>)?.personal_details || null,
+    };
+  }
+
+  async verifyPublicByTokenOrId(
+    tokenOrId: string,
+    isManualId = false,
+  ): Promise<{
+    status: 'ACTIVE' | 'EXPIRED' | 'REVOKED';
+    photo: string | null;
+    name: string;
+    id: string;
+    role: string;
+    expiry: string | null;
+  }> {
+    const cleaned = (tokenOrId || '').trim();
+    if (!cleaned) {
+      throw new NotFoundException({
+        message: 'Verification token or membership ID is required',
+        code: 'INVALID_VERIFICATION_INPUT',
+      });
+    }
+
+    const membership = isManualId
+      ? await this.memberships.findOne({
+          where: { membership_number: cleaned },
+          relations: ['category', 'user'],
+        })
+      : await this.memberships.findOne({
+          where: [{ qr_token: cleaned }, { membership_number: cleaned }],
+          relations: ['category', 'user'],
+        });
+
+    if (!membership) {
+      throw new NotFoundException({
+        message: 'No matching HRSJM member record found',
+        code: 'MEMBERSHIP_NOT_FOUND',
+      });
+    }
+
+    let computedStatus: 'ACTIVE' | 'EXPIRED' | 'REVOKED' = 'ACTIVE';
+    if (
+      membership.status === MembershipStatus.REVOKED ||
+      membership.status === MembershipStatus.SUSPENDED ||
+      membership.status === MembershipStatus.CANCELLED ||
+      membership.status === MembershipStatus.REJECTED ||
+      membership.revoked_at !== null
+    ) {
+      computedStatus = 'REVOKED';
+    } else if (
+      membership.status === MembershipStatus.EXPIRED ||
+      (membership.expiry_date && new Date(membership.expiry_date) < new Date())
+    ) {
+      computedStatus = 'EXPIRED';
+    } else if (
+      membership.status !== MembershipStatus.ACTIVE &&
+      membership.status !== MembershipStatus.APPROVED
+    ) {
+      computedStatus = 'REVOKED';
+    }
+
+    const appData = (membership.application_data || {}) as Record<string, any>;
+    const photo =
+      membership.user?.avatar ||
+      (typeof appData.photo_url === 'string' ? appData.photo_url : null) ||
+      null;
+
+    return {
+      status: computedStatus,
+      photo,
+      name: membership.user?.full_name || appData.full_name || 'HRSJM Member',
+      id: membership.membership_number || membership.id,
+      role: membership.category?.name || appData.membership_type || 'Member',
+      expiry: membership.expiry_date
+        ? new Date(membership.expiry_date).toISOString()
+        : null,
     };
   }
 

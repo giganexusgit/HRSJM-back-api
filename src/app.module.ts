@@ -31,6 +31,7 @@ import { ReceiptsModule } from './modules/receipts/receipts.module';
 import { EventsModule } from './modules/events/events.module';
 import { NewsModule } from './modules/news/news.module';
 import { BlogsModule } from './modules/blogs/blogs.module';
+import { PetitionsModule } from './modules/petitions/petitions.module';
 import { RightsModule } from './modules/rights/rights.module';
 import { MockGatewayModule } from './modules/mock-gateway/mock-gateway.module';
 import paymentConfig from './config/payment.config';
@@ -82,6 +83,7 @@ import { TransactionsModule } from './modules/transactions/transactions.module';
     EventsModule,
     NewsModule,
     BlogsModule,
+    PetitionsModule,
     RightsModule,
     MockGatewayModule,
     CashfreeModule,

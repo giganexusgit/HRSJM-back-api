@@ -13,6 +13,7 @@ import { UsersModule } from '../users/users.module';
 
 import { RenewalRequestEntity } from '../renewals/entities/renewal-request.entity';
 import { MembershipIdController } from './controllers/membership-id.controller';
+import { VerifyController } from './controllers/verify.controller';
 
 import { NotificationsModule } from '../notifications/notifications.module';
 
@@ -31,7 +32,7 @@ import { NotificationsModule } from '../notifications/notifications.module';
     UsersModule,
     NotificationsModule,
   ],
-  controllers: [MembershipsController, MembershipIdController],
+  controllers: [MembershipsController, MembershipIdController, VerifyController],
   providers: [MembershipsService],
   exports: [MembershipsService],
 })

@@ -5,6 +5,7 @@ export const MembershipStatus = {
   REJECTED: 'REJECTED',
   ACTIVE: 'ACTIVE',
   EXPIRED: 'EXPIRED',
+  REVOKED: 'REVOKED',
   CANCELLED: 'CANCELLED',
   SUSPENDED: 'SUSPENDED',
 } as const;
