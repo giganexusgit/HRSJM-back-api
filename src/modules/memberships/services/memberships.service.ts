@@ -2226,7 +2226,12 @@ export class MembershipsService {
     name: string;
     id: string;
     role: string;
+    designation: string;
     expiry: string | null;
+    isLifetime: boolean;
+    joinedOn: string | null;
+    state: string | null;
+    district: string | null;
   }> {
     const cleaned = (tokenOrId || '').trim();
     if (!cleaned) {
@@ -2236,15 +2241,91 @@ export class MembershipsService {
       });
     }
 
-    const membership = isManualId
-      ? await this.memberships.findOne({
-          where: { membership_number: cleaned },
-          relations: ['category', 'user'],
-        })
-      : await this.memberships.findOne({
-          where: [{ qr_token: cleaned }, { membership_number: cleaned }],
-          relations: ['category', 'user'],
+    const isUuid =
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(cleaned);
+
+    let membership: MembershipEntity | null = null;
+    if (isUuid && !isManualId) {
+      membership = await this.memberships.findOne({
+        where: [{ id: cleaned }, { user_id: cleaned }],
+        relations: ['category', 'user'],
+        order: { created_at: 'DESC' },
+      });
+    } else {
+      const qb = this.memberships
+        .createQueryBuilder('m')
+        .leftJoinAndSelect('m.category', 'category')
+        .leftJoinAndSelect('m.user', 'user');
+
+      if (isManualId) {
+        qb.where('LOWER(m.membership_number) = LOWER(:q)', { q: cleaned });
+      } else {
+        qb.where('LOWER(m.qr_token) = LOWER(:q) OR LOWER(m.membership_number) = LOWER(:q)', {
+          q: cleaned,
         });
+      }
+
+      membership = await qb.orderBy('m.created_at', 'DESC').getOne();
+    }
+
+    // Fallback for Admin/Staff/Member ID cards formatted as HRSJM-<8-char User UUID prefix>
+    if (!membership) {
+      const prefixMatch = cleaned.match(/^HRSJM-([0-9a-f]{8})$/i);
+      if (prefixMatch) {
+        const prefix = prefixMatch[1].toUpperCase();
+        const user = await this.dataSource
+          .getRepository(UserEntity)
+          .createQueryBuilder('u')
+          .leftJoinAndSelect('u.user_roles', 'ur')
+          .leftJoinAndSelect('ur.role', 'role')
+          .where('UPPER(LEFT(CAST(u.id AS text), 8)) = :prefix', { prefix })
+          .getOne();
+
+        if (user) {
+          // Check if this user also has a membership record
+          membership = await this.memberships.findOne({
+            where: { user_id: user.id },
+            relations: ['category', 'user'],
+            order: { created_at: 'DESC' },
+          });
+
+          if (!membership) {
+            const roleNames = (user.user_roles || [])
+              .map((ur) => ur.role?.name)
+              .filter(Boolean) as string[];
+            const isAdmin = roleNames.some((r) => {
+              const upper = r.toUpperCase();
+              return upper === 'ADMIN' || upper === 'SUPER_ADMIN';
+            });
+            const primaryRole = isAdmin
+              ? roleNames.find((r) => r.toUpperCase() === 'SUPER_ADMIN')
+                ? 'Super Admin'
+                : 'Admin'
+              : roleNames[0] || 'Official Member';
+
+            const userStatus = String(user.status || '').toUpperCase();
+            const computedUserStatus: 'ACTIVE' | 'EXPIRED' | 'REVOKED' =
+              userStatus === 'ACTIVE' ? 'ACTIVE' : 'REVOKED';
+
+            return {
+              status: computedUserStatus,
+              photo: user.avatar || null,
+              name: user.full_name || 'HRSJM Official',
+              id: `HRSJM-${String(user.id).slice(0, 8).toUpperCase()}`,
+              role: primaryRole,
+              designation: primaryRole,
+              expiry: null,
+              isLifetime: isAdmin,
+              joinedOn: user.created_at
+                ? new Date(user.created_at).toISOString()
+                : null,
+              state: null,
+              district: null,
+            };
+          }
+        }
+      }
+    }
 
     if (!membership) {
       throw new NotFoundException({
@@ -2252,6 +2333,8 @@ export class MembershipsService {
         code: 'MEMBERSHIP_NOT_FOUND',
       });
     }
+
+    const isAdmin = await this.isUserAdmin(membership.user_id);
 
     let computedStatus: 'ACTIVE' | 'EXPIRED' | 'REVOKED' = 'ACTIVE';
     if (
@@ -2263,8 +2346,9 @@ export class MembershipsService {
     ) {
       computedStatus = 'REVOKED';
     } else if (
-      membership.status === MembershipStatus.EXPIRED ||
-      (membership.expiry_date && new Date(membership.expiry_date) < new Date())
+      !isAdmin &&
+      (membership.status === MembershipStatus.EXPIRED ||
+        (membership.expiry_date && new Date(membership.expiry_date) < new Date()))
     ) {
       computedStatus = 'EXPIRED';
     } else if (
@@ -2280,15 +2364,38 @@ export class MembershipsService {
       (typeof appData.photo_url === 'string' ? appData.photo_url : null) ||
       null;
 
+    const joinedDate =
+      membership.start_date ||
+      membership.approval_date ||
+      membership.applied_at ||
+      membership.created_at ||
+      null;
+
+    const designation =
+      membership.membership_position ||
+      (typeof appData.applied_post_name === 'string' ? appData.applied_post_name : '') ||
+      membership.category?.name ||
+      (typeof appData.membership_type === 'string' ? appData.membership_type : '') ||
+      'Member';
+
+    const effectiveExpiry = isAdmin
+      ? null
+      : membership.expiry_date
+        ? new Date(membership.expiry_date).toISOString()
+        : null;
+
     return {
       status: computedStatus,
       photo,
       name: membership.user?.full_name || appData.full_name || 'HRSJM Member',
       id: membership.membership_number || membership.id,
-      role: membership.category?.name || appData.membership_type || 'Member',
-      expiry: membership.expiry_date
-        ? new Date(membership.expiry_date).toISOString()
-        : null,
+      role: membership.category?.name || appData.membership_type || designation,
+      designation,
+      expiry: effectiveExpiry,
+      isLifetime: isAdmin || !membership.expiry_date,
+      joinedOn: joinedDate ? new Date(joinedDate).toISOString() : null,
+      state: typeof appData.state === 'string' ? appData.state : null,
+      district: typeof appData.district === 'string' ? appData.district : null,
     };
   }
 
