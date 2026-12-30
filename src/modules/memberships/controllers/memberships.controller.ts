@@ -77,14 +77,23 @@ export class MembershipsController {
     return this.membershipsService.getMyMembership(user.sub);
   }
 
+  @Get('memberships/next-number')
+  @UseGuards(JwtAuthGuard, PermissionsGuard)
+  @RequirePermissions('membership.read')
+  @ApiOperation({ summary: 'Generate preview of next unique Membership ID (admin)' })
+  getNextMembershipNumber(@Query('after') after?: string) {
+    return this.membershipsService.previewNextMemberNumber(after);
+  }
+
   @Throttle({ default: { limit: 15, ttl: 60000 } })
   @Get('memberships/check-duplicate')
-  @ApiOperation({ summary: 'Check if mobile number or email already has an existing membership or account' })
+  @ApiOperation({ summary: 'Check if mobile number, email, or membership ID already exists' })
   checkDuplicate(
     @Query('email') email?: string,
     @Query('phone') phone?: string,
+    @Query('membership_number') membershipNumber?: string,
   ) {
-    return this.membershipsService.checkDuplicate(email, phone);
+    return this.membershipsService.checkDuplicate(email, phone, membershipNumber);
   }
 
   @Throttle({ default: { limit: 15, ttl: 60000 } })

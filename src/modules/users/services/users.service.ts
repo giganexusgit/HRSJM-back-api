@@ -248,6 +248,8 @@ export class UsersService {
     dob?: string | null;
     gender?: string | null;
     avatar?: string | null;
+    address?: string | null;
+    status?: CommonStatus;
   }): Promise<UserEntity> {
     return this.dataSource.transaction(async (manager) => {
       const user = await manager
@@ -261,6 +263,8 @@ export class UsersService {
             dob: input.dob ?? null,
             gender: input.gender ?? null,
             avatar: input.avatar ?? null,
+            address: input.address ?? null,
+            ...(input.status ? { status: input.status } : {}),
           }),
         );
 

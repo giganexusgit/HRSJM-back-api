@@ -27,6 +27,7 @@ import { ListMembershipsDto } from '../dto/list-memberships.dto';
 import { UpdateMembershipStatusDto } from '../dto/update-membership-status.dto';
 import { CommonStatus } from '../../../common/enums/common-status.enum';
 import { MembershipStatus } from '../../../common/enums/membership-status.enum';
+import { PaymentStatus } from '../../../common/enums/payment-status.enum';
 import { AuditService } from '../../audit/services/audit.service';
 import { DocumentsService } from '../../documents/services/documents.service';
 import {
@@ -89,9 +90,17 @@ export class MembershipsService {
     actingUserId?: string,
     isAdmin = false,
   ): Promise<MembershipEntity> {
-    const category = await this.categories.findOne({
-      where: { id: dto.category_id },
-    });
+    let category: MembershipCategoryEntity | null = null;
+    if (dto.category_id) {
+      category = await this.categories.findOne({
+        where: { id: dto.category_id },
+      });
+    } else if (isAdmin) {
+      category = await this.categories.findOne({
+        where: { status: CommonStatus.ACTIVE },
+        order: { fee: 'ASC', created_at: 'ASC' },
+      });
+    }
 
     if (!category) {
       throw new NotFoundException({
@@ -185,8 +194,17 @@ export class MembershipsService {
         });
       }
     }
-    const isPaidInitial = inputAppData.payment_status === 'SUCCESS' || inputAppData.payment_completed === true;
-    let shouldBeActive = Boolean(isAdmin && isPaidInitial);
+    const resolvedStatusInput = isAdmin && dto.status ? dto.status : undefined;
+    const isPaidInitial =
+      dto.payment_status === 'SUCCESS' ||
+      inputAppData.payment_status === 'SUCCESS' ||
+      inputAppData.payment_completed === true;
+    const adminRequestedActive =
+      isAdmin &&
+      (resolvedStatusInput === MembershipStatus.ACTIVE ||
+        resolvedStatusInput === MembershipStatus.APPROVED ||
+        (!resolvedStatusInput && isPaidInitial));
+    let shouldBeActive = Boolean(adminRequestedActive || (!resolvedStatusInput && isAdmin && isPaidInitial));
     const rawDocs = (inputAppData.documents as any[]) || [];
 
     // Enforce 4 mandatory documents + format/size validation for applicant submissions (unless admin-created)
@@ -362,6 +380,16 @@ export class MembershipsService {
         // Create new user with provided password (or default '123456') and role 'MEMBER'
         const rawPassword = dto.password && dto.password.trim().length >= 6 ? dto.password.trim() : '123456';
         const passwordHash = await bcrypt.hash(rawPassword, 10);
+        const isSuspendedOrInactive =
+          isAdmin &&
+          (resolvedStatusInput === MembershipStatus.SUSPENDED ||
+            resolvedStatusInput === MembershipStatus.EXPIRED ||
+            resolvedStatusInput === MembershipStatus.REVOKED ||
+            resolvedStatusInput === MembershipStatus.CANCELLED);
+        const formattedAddress =
+          [inputPersonal.address, inputPersonal.city, inputPersonal.district, inputPersonal.state, inputPersonal.pincode, inputPersonal.country]
+            .filter(Boolean)
+            .join(', ') || null;
         const newUser = await this.usersService.createUserWithRole({
           full_name: dto.full_name || 'Applicant',
           mobile_number: dto.mobile_number,
@@ -371,6 +399,8 @@ export class MembershipsService {
           dob: rawDob,
           gender: inputPersonal.gender ?? null,
           avatar: resolvedAvatar,
+          address: formattedAddress,
+          status: isSuspendedOrInactive ? CommonStatus.INACTIVE : CommonStatus.ACTIVE,
         });
         targetUserId = newUser.id;
       }
@@ -394,6 +424,8 @@ export class MembershipsService {
           MembershipStatus.UNDER_REVIEW,
           MembershipStatus.APPROVED,
           MembershipStatus.ACTIVE,
+          MembershipStatus.EXPIRED,
+          MembershipStatus.SUSPENDED,
           MembershipStatus.REJECTED,
         ]),
       },
@@ -463,7 +495,52 @@ export class MembershipsService {
       }
     }
 
+    const requestedPosition =
+      (isAdmin ? dto.membership_position?.trim() : undefined) ||
+      (inputAppData.designation ? String(inputAppData.designation).trim() : undefined);
+    const normalizedRequestedPosition = requestedPosition
+      ? normalizeMembershipPosition(requestedPosition) || requestedPosition
+      : null;
+
+    const resolvedFeeAmount =
+      isAdmin && dto.payment_amount !== undefined && dto.payment_amount !== null
+        ? Number(dto.payment_amount)
+        : category.fee
+          ? Number(category.fee)
+          : extraData.package_fee
+            ? Number(String(extraData.package_fee).replace(/[^0-9.]/g, ''))
+            : 0;
+    const resolvedInitialPaymentStatus = (
+      (isAdmin ? dto.payment_status : undefined) ||
+      (extraData.payment_status as string) ||
+      (isAdmin && resolvedFeeAmount > 0 ? 'SUCCESS' : resolvedFeeAmount === 0 ? 'EXEMPT' : 'PENDING')
+    ).toUpperCase();
+
+    if (isAdmin && dto.membership_type?.trim()) {
+      (appData as any).membership_type = dto.membership_type.trim();
+    }
+    if (normalizedRequestedPosition) {
+      (appData as any).designation = normalizedRequestedPosition;
+    }
+    if (isAdmin && dto.payment_amount !== undefined && dto.payment_amount !== null) {
+      (appData as any).payment_amount = resolvedFeeAmount;
+    }
+    if (isAdmin) {
+      (appData as any).payment_status = resolvedInitialPaymentStatus;
+    }
+
     if (existingActiveOrPending) {
+      if (isAdmin) {
+        throw new ConflictException({
+          message: 'A membership record already exists for this mobile number or email. Existing member records cannot be overwritten.',
+          code: 'MEMBERSHIP_ALREADY_EXISTS',
+          details: {
+            membership_id: existingActiveOrPending.id,
+            membership_number: existingActiveOrPending.membership_number,
+            status: existingActiveOrPending.status,
+          },
+        });
+      }
       if (!isAdmin) {
         if (
           existingActiveOrPending.status === MembershipStatus.ACTIVE ||
@@ -565,26 +642,75 @@ export class MembershipsService {
     }
 
     // reuse extraData from above
-    const isPaid = extraData.payment_status === 'SUCCESS' || extraData.payment_completed === true;
-    shouldBeActive = Boolean(isAdmin && isPaid);
-    let initialStatus = shouldBeActive ? MembershipStatus.ACTIVE : MembershipStatus.PENDING;
-    let initialNumber: string = await this.generateMemberNumber();
+    const isPaid = resolvedInitialPaymentStatus === 'SUCCESS' || extraData.payment_completed === true;
+    shouldBeActive = Boolean(
+      isAdmin
+        ? (resolvedStatusInput
+            ? resolvedStatusInput === MembershipStatus.ACTIVE || resolvedStatusInput === MembershipStatus.APPROVED
+            : isPaid)
+        : false,
+    );
+    let initialStatus: MembershipStatus = isAdmin && resolvedStatusInput
+      ? resolvedStatusInput
+      : shouldBeActive
+        ? MembershipStatus.ACTIVE
+        : MembershipStatus.PENDING;
+
+    let initialNumber: string;
+    if (isAdmin && dto.membership_number?.trim()) {
+      const candidateNum = dto.membership_number.trim().toUpperCase();
+      const dupNum = await this.memberships.findOne({
+        where: { membership_number: candidateNum },
+      });
+      if (dupNum) {
+        throw new ConflictException({
+          message: `Membership ID "${candidateNum}" is already assigned to another member.`,
+          code: 'DUPLICATE_MEMBERSHIP_ID',
+          details: { membership_number: candidateNum },
+        });
+      }
+      initialNumber = candidateNum;
+    } else {
+      initialNumber = await this.generateMemberNumber();
+    }
+
     let initialStartDate: Date | null = null;
     let initialExpiryDate: Date | null = null;
     let initialApprovalDate: Date | null = null;
+    let initialRevokedAt: Date | null = null;
 
     if (appData) {
       (appData as any).application_id = initialNumber;
       (appData as any).membership_number = initialNumber;
     }
 
-    if (shouldBeActive) {
+    if (isAdmin && dto.start_date) {
+      initialStartDate = new Date(dto.start_date);
+    } else if (
+      shouldBeActive ||
+      initialStatus === MembershipStatus.EXPIRED ||
+      initialStatus === MembershipStatus.SUSPENDED
+    ) {
       initialStartDate = new Date();
-      initialApprovalDate = new Date();
+    }
+
+    if (isAdmin && dto.expiry_date) {
+      initialExpiryDate = new Date(dto.expiry_date);
+    } else if (initialStartDate) {
       const validityDays = category.validity_days || 365;
-      const expiry = new Date();
+      const expiry = new Date(initialStartDate);
       expiry.setDate(expiry.getDate() + validityDays);
       initialExpiryDate = expiry;
+    }
+
+    if (shouldBeActive) {
+      initialApprovalDate = initialStartDate || new Date();
+    } else if (
+      initialStatus === MembershipStatus.SUSPENDED ||
+      initialStatus === MembershipStatus.REVOKED ||
+      initialStatus === MembershipStatus.CANCELLED
+    ) {
+      initialRevokedAt = new Date();
     }
 
     const membership = this.memberships.create({
@@ -592,12 +718,16 @@ export class MembershipsService {
       category_id: category.id,
       status: initialStatus,
       membership_number: initialNumber,
+      membership_position: normalizedRequestedPosition,
       referral_code: shouldBeActive ? await this.generateUniqueReferralCode() : null,
+      qr_token: shouldBeActive ? randomBytes(24).toString('base64url') : null,
       referred_by_id: referrerMembership ? referrerMembership.id : null,
       referred_by_code: referrerMembership ? (referrerMembership.referral_code || cleanedReferralCode) : null,
       start_date: initialStartDate,
       expiry_date: initialExpiryDate,
       approval_date: initialApprovalDate,
+      revoked_at: initialRevokedAt,
+      revoked_reason: initialRevokedAt ? (dto.admin_notes || 'Created with inactive/suspended status by admin') : null,
       application_data: Object.keys(appData).length > 0 ? appData : null,
       admin_notes: dto.admin_notes ?? null,
       created_by: actingUserId || targetUserId,
@@ -703,19 +833,16 @@ export class MembershipsService {
     if (shouldBeActive) {
       try {
         await this.usersService.assignMemberRole(targetUserId);
+        await this.dataSource.getRepository(UserEntity).update(targetUserId, { status: CommonStatus.ACTIVE });
       } catch (err: any) {
         console.warn(`[MembershipsService] Could not assign member role: ${err?.message}`);
       }
     }
 
-    // Record initial membership payment if category has fee
-    const feeAmount = category.fee
-      ? Number(category.fee)
-      : extraData.package_fee
-        ? Number(String(extraData.package_fee).replace(/[^0-9.]/g, ''))
-        : 0;
+    // Record initial membership payment if category/admin has fee and payment is not exempt
+    const feeAmount = resolvedFeeAmount;
 
-    if (feeAmount > 0) {
+    if (feeAmount > 0 && resolvedInitialPaymentStatus !== 'EXEMPT') {
       try {
         const existingPayment = await this.payments.findOne({
           where: { membership_id: saved.id },
@@ -732,23 +859,26 @@ export class MembershipsService {
           const resolvedMethod =
             (extraData.payment_mode as string) ||
             (paymentObj?.method as string) ||
-            'CASHFREE';
+            (isAdmin ? 'ADMIN_DIRECT' : 'CASHFREE');
+          const resolvedPayStatusEnum =
+            resolvedInitialPaymentStatus === 'PENDING' ? PaymentStatus.PENDING : PaymentStatus.SUCCESS;
 
           const newPayment = this.payments.create({
             membership_id: saved.id,
             user_id: targetUserId,
             amount: feeAmount,
             payment_method: resolvedMethod,
-            payment_status: 'SUCCESS',
+            payment_status: resolvedPayStatusEnum,
             gateway_payment_id: resolvedGatewayRef,
-            payment_date: new Date(),
+            payment_date: resolvedPayStatusEnum === PaymentStatus.SUCCESS ? new Date() : null,
             created_by: actingUserId || targetUserId,
             updated_by: actingUserId || targetUserId,
           });
           const savedPayment = await this.payments.save(newPayment);
 
-          // Atomically generate double-entry accounting entry, official receipt, and receipt voucher
-          try {
+          // Atomically generate double-entry accounting entry, official receipt, and receipt voucher when paid
+          if (resolvedPayStatusEnum === PaymentStatus.SUCCESS) {
+            try {
             const isCash = savedPayment.payment_method === 'CASH';
             const receivingCode = isCash ? '1002' : '1001';
             const entryDate = new Date();
@@ -848,8 +978,9 @@ export class MembershipsService {
                 await manager.save(receiptEntry);
               }
             });
-          } catch (syncErr: any) {
-            console.warn(`[MembershipsService] Could not auto-generate receipt voucher: ${syncErr?.message}`);
+            } catch (syncErr: any) {
+              console.warn(`[MembershipsService] Could not auto-generate receipt voucher: ${syncErr?.message}`);
+            }
           }
         }
       } catch (payErr: any) {
@@ -873,13 +1004,17 @@ export class MembershipsService {
     // Send real-time notification to applicant and administrators
     await this.notifications.sendToUser(
       targetUserId,
-      'Membership Application Received',
-      `Your application for ${category.name} has been received and is pending verification.`,
+      isAdmin && shouldBeActive ? 'Membership Activated' : 'Membership Application Received',
+      isAdmin && shouldBeActive
+        ? `Your HRSJM membership (#${appNumber}) has been created and activated.`
+        : `Your application for ${category.name} has been received and is pending verification.`,
       actingUserId || targetUserId,
     );
     await this.notifications.sendToAdmins(
-      'New Membership Application',
-      `New membership application submitted by ${dto.full_name || 'Applicant'} (${dto.mobile_number || targetUserId}) for ${category.name}.`,
+      isAdmin && shouldBeActive ? 'New Member Added' : 'New Membership Application',
+      isAdmin && shouldBeActive
+        ? `New active member ${dto.full_name || 'Member'} (#${appNumber}) added by admin.`
+        : `New membership application submitted by ${dto.full_name || 'Applicant'} (${dto.mobile_number || targetUserId}) for ${category.name}.`,
       actingUserId || targetUserId,
     );
 
@@ -1409,6 +1544,69 @@ export class MembershipsService {
       membership.admin_notes = dto.admin_notes;
     }
 
+    if (dto.start_date !== undefined) {
+      if (!isAdmin) {
+        throw new ForbiddenException({
+          message: 'Only authorized admins can update membership start date',
+          code: 'FORBIDDEN_DATE_UPDATE',
+        });
+      }
+      const parsedStart = new Date(dto.start_date);
+      if (Number.isNaN(parsedStart.getTime())) {
+        throw new BadRequestException({
+          message: 'Invalid start_date provided',
+          code: 'INVALID_START_DATE',
+        });
+      }
+      membership.start_date = parsedStart;
+      membership.approval_date = parsedStart;
+    }
+
+    if (dto.expiry_date !== undefined) {
+      if (!isAdmin) {
+        throw new ForbiddenException({
+          message: 'Only authorized admins can update membership expiry date',
+          code: 'FORBIDDEN_DATE_UPDATE',
+        });
+      }
+      const parsedExpiry = new Date(dto.expiry_date);
+      if (Number.isNaN(parsedExpiry.getTime())) {
+        throw new BadRequestException({
+          message: 'Invalid expiry_date provided',
+          code: 'INVALID_EXPIRY_DATE',
+        });
+      }
+      if (membership.start_date && parsedExpiry < membership.start_date) {
+        throw new BadRequestException({
+          message: 'Membership expiry date cannot be earlier than start date',
+          code: 'INVALID_DATE_RANGE',
+        });
+      }
+      membership.expiry_date = parsedExpiry;
+
+      // Extending expiry into the future on a suspended/expired membership reactivates both membership & user login
+      if (
+        parsedExpiry.getTime() > Date.now() &&
+        (membership.status === MembershipStatus.SUSPENDED ||
+          membership.status === MembershipStatus.EXPIRED ||
+          membership.status === MembershipStatus.CANCELLED)
+      ) {
+        membership.status = MembershipStatus.ACTIVE;
+        membership.revoked_at = null;
+        membership.revoked_reason = null;
+        if (membership.user_id) {
+          try {
+            await this.dataSource.getRepository(UserEntity).update(
+              { id: membership.user_id },
+              { status: CommonStatus.ACTIVE, updated_by: actingUserId },
+            );
+          } catch (err) {
+            console.warn('Could not reactivate user on membership expiry extension:', err);
+          }
+        }
+      }
+    }
+
     if (dto.membership_position !== undefined) {
       if (!isAdmin) {
         throw new ForbiddenException({
@@ -1580,6 +1778,7 @@ export class MembershipsService {
       });
     }
 
+    const previousStatus = membership.status;
     membership.status = dto.status;
     membership.updated_by = actingUserId;
 
@@ -1618,15 +1817,20 @@ export class MembershipsService {
         (membership.application_data as any)?.type === 'DONATION_SEEKER' ||
         (membership.application_data as any)?.membership_type === 'Donation Seeker';
 
+      const isPendingApproval =
+        dto.status === MembershipStatus.APPROVED &&
+        (previousStatus === MembershipStatus.PENDING ||
+          previousStatus === MembershipStatus.UNDER_REVIEW);
+
       if (!isSeekerApp) {
         const assignedPos = membership.membership_position;
-        if (!assignedPos) {
+        if (isPendingApproval && !assignedPos) {
           throw new BadRequestException({
             message: 'Position assignment is required before approving a membership application',
             code: 'MEMBERSHIP_POSITION_REQUIRED',
           });
         }
-        if (!isValidMembershipPosition(assignedPos)) {
+        if (assignedPos && !isValidMembershipPosition(assignedPos)) {
           throw new BadRequestException({
             message: `Invalid membership position '${assignedPos}'. Must be one of the 25 official HRSJM positions.`,
             code: 'INVALID_MEMBERSHIP_POSITION',
@@ -1635,7 +1839,7 @@ export class MembershipsService {
         }
       }
       const now = new Date();
-      membership.approval_date = now;
+      membership.approval_date = membership.approval_date || now;
       if (!membership.start_date) {
         membership.start_date = now;
       }
@@ -1646,9 +1850,13 @@ export class MembershipsService {
         appData.validity,
         membership.category?.validity_days || 365,
       );
-      if (!membership.expiry_date) {
+      if (
+        !membership.expiry_date ||
+        (dto.status === MembershipStatus.ACTIVE && membership.expiry_date.getTime() <= now.getTime())
+      ) {
+        const baseDate = !membership.expiry_date ? membership.start_date : now;
         membership.expiry_date = new Date(
-          membership.start_date.getTime() + validityInfo.validityDays * 24 * 60 * 60 * 1000,
+          baseDate.getTime() + validityInfo.validityDays * 24 * 60 * 60 * 1000,
         );
       }
       if (!membership.membership_number) {
@@ -2468,14 +2676,27 @@ export class MembershipsService {
     return new Date(membership.expiry_date) >= new Date();
   }
 
-  private async generateMemberNumber(): Promise<string> {
+  async previewNextMemberNumber(after?: string): Promise<{ membership_number: string }> {
+    let minAfter = 0;
+    if (after && typeof after === 'string') {
+      const m = after.trim().toUpperCase().match(/(\d+)$/);
+      if (m) {
+        const parsed = parseInt(m[1], 10);
+        if (!isNaN(parsed)) minAfter = parsed;
+      }
+    }
+    const membership_number = await this.generateMemberNumber(minAfter);
+    return { membership_number };
+  }
+
+  private async generateMemberNumber(minAfter = 0): Promise<string> {
     try {
       const allMembers = await this.memberships
         .createQueryBuilder('m')
         .select(['m.id', 'm.membership_number', 'm.application_data'])
         .getRawMany();
 
-      let maxNum = 0;
+      let maxNum = minAfter;
       for (const row of allMembers) {
         const val = row.m_membership_number || row.membership_number;
         if (val && typeof val === 'string' && val.startsWith('HRSJM-') && !val.startsWith('HRSJM-SEK')) {
@@ -2532,13 +2753,32 @@ export class MembershipsService {
     };
   }
 
-  async checkDuplicate(email?: string, phone?: string): Promise<{
+  async checkDuplicate(
+    email?: string,
+    phone?: string,
+    membershipNumber?: string,
+  ): Promise<{
     isDuplicate: boolean;
-    field?: 'email' | 'phone' | 'both';
+    field?: 'email' | 'phone' | 'both' | 'membership_number';
     message?: string;
     existingStatus?: string;
     membershipNumber?: string;
   }> {
+    if (membershipNumber && membershipNumber.trim()) {
+      const cleanId = membershipNumber.trim().toUpperCase();
+      const existingByNum = await this.memberships.findOne({
+        where: { membership_number: cleanId },
+      });
+      if (existingByNum) {
+        return {
+          isDuplicate: true,
+          field: 'membership_number',
+          message: `Membership ID "${cleanId}" is already assigned to another member.`,
+          existingStatus: existingByNum.status,
+          membershipNumber: existingByNum.membership_number || cleanId,
+        };
+      }
+    }
     const cleanPhone = phone ? phone.replace(/\D/g, '').slice(-10) : '';
     const cleanEmail = email ? email.trim().toLowerCase() : '';
 

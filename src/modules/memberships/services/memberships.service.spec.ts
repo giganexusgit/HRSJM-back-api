@@ -299,6 +299,86 @@ describe('MembershipsService', () => {
         }),
       );
     });
+
+    it('creates ACTIVE member directly when admin supplies membership details and unique ID', async () => {
+      categoriesRepo.findOne.mockResolvedValue(activeCategory);
+      membershipsRepo.findOne.mockResolvedValue(null);
+
+      const result = await service.apply(
+        {
+          category_id: 'cat-1',
+          user_id: 'user-admin-target',
+          full_name: 'Admin Added Member',
+          membership_number: 'hrsjm-00999',
+          status: MembershipStatus.ACTIVE,
+          start_date: '2026-12-30T00:00:00.000Z',
+          expiry_date: '2027-12-30T23:59:59.000Z',
+          membership_position: 'President',
+          payment_status: 'SUCCESS',
+          payment_amount: 1500,
+          personal_details: { dob: '1990-05-15', gender: 'Male', city: 'Mumbai', state: 'Maharashtra' },
+        },
+        'admin-1',
+        true,
+      );
+
+      expect(result.id).toBe('mem-1');
+      expect(membershipsRepo.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          user_id: 'user-admin-target',
+          status: MembershipStatus.ACTIVE,
+          membership_number: 'HRSJM-00999',
+          membership_position: 'President',
+        }),
+      );
+    });
+
+    it('rejects duplicate membership_number when admin creates a member', async () => {
+      categoriesRepo.findOne.mockResolvedValue(activeCategory);
+      membershipsRepo.findOne
+        .mockResolvedValueOnce(null) // no existing membership for user_id
+        .mockResolvedValueOnce({ id: 'mem-existing', membership_number: 'HRSJM-00999' });
+
+      await expect(
+        service.apply(
+          {
+            category_id: 'cat-1',
+            user_id: 'user-new',
+            membership_number: 'HRSJM-00999',
+            personal_details: { dob: '1990-05-15' },
+          },
+          'admin-1',
+          true,
+        ),
+      ).rejects.toThrow(ConflictException);
+    });
+
+    it('does not overwrite existing member record when admin submits duplicate mobile/user', async () => {
+      categoriesRepo.findOne.mockResolvedValue(activeCategory);
+      membershipsRepo.findOne.mockResolvedValueOnce({
+        id: 'mem-existing',
+        user_id: 'user-1',
+        status: MembershipStatus.ACTIVE,
+        membership_number: 'HRSJM-00001',
+      });
+
+      await expect(
+        service.apply(
+          {
+            category_id: 'cat-1',
+            user_id: 'user-1',
+            personal_details: { dob: '1990-05-15' },
+          },
+          'admin-1',
+          true,
+        ),
+      ).rejects.toThrow(ConflictException);
+    });
+
+    it('returns generated next membership number preview', async () => {
+      const res = await service.previewNextMemberNumber();
+      expect(res.membership_number).toMatch(/^HRSJM-\d{5}$/);
+    });
   });
 
   describe('getById', () => {
@@ -382,6 +462,31 @@ describe('MembershipsService', () => {
       await expect(
         service.update('mem-1', { admin_notes: 'note' }, 'user-1', false),
       ).rejects.toThrow(BadRequestException);
+    });
+
+    it('reactivates suspended membership and user account when admin extends expiry_date into future', async () => {
+      const futureDate = new Date(Date.now() + 365 * 24 * 60 * 60 * 1000);
+      const mockMembership = {
+        id: 'mem-ext-1',
+        user_id: 'user-ext-1',
+        status: MembershipStatus.SUSPENDED,
+        start_date: new Date('2024-12-01T00:00:00.000Z'),
+        expiry_date: new Date('2026-12-01T00:00:00.000Z'),
+      };
+      membershipsRepo.findOne.mockResolvedValue(mockMembership);
+
+      const result = await service.update(
+        'mem-ext-1',
+        { expiry_date: futureDate.toISOString() },
+        'admin-1',
+        true,
+      );
+
+      expect(result.status).toBe(MembershipStatus.ACTIVE);
+      expect(mockRepo.update).toHaveBeenCalledWith(
+        { id: 'user-ext-1' },
+        expect.objectContaining({ status: CommonStatus.ACTIVE }),
+      );
     });
   });
 
@@ -533,6 +638,35 @@ describe('MembershipsService', () => {
       expect(mockRepo.update).toHaveBeenCalledWith(
         expect.objectContaining({ user_id: 'user-1' }),
         expect.objectContaining({ revoked_at: expect.any(Date) }),
+      );
+    });
+
+    it('reactivates a suspended direct member without a position and extends expired validity', async () => {
+      const pastExpiry = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000);
+      const mockMembership = {
+        id: 'mem-reactivate-1',
+        user_id: 'user-reactivate-1',
+        membership_number: 'HRSJM-00100',
+        status: MembershipStatus.SUSPENDED,
+        membership_position: null,
+        start_date: new Date('2024-12-01T00:00:00.000Z'),
+        expiry_date: pastExpiry,
+        category: activeCategory,
+      };
+      membershipsRepo.findOne.mockResolvedValue(mockMembership);
+
+      const saved = await service.updateStatus(
+        'mem-reactivate-1',
+        { status: MembershipStatus.ACTIVE },
+        'admin-1',
+      );
+
+      expect(saved.status).toBe(MembershipStatus.ACTIVE);
+      expect(saved.expiry_date).not.toBeNull();
+      expect(saved.expiry_date!.getTime()).toBeGreaterThan(Date.now());
+      expect(mockRepo.update).toHaveBeenCalledWith(
+        { id: 'user-reactivate-1' },
+        expect.objectContaining({ status: CommonStatus.ACTIVE }),
       );
     });
   });

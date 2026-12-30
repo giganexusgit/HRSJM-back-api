@@ -1,18 +1,25 @@
 import {
+  IsDateString,
   IsEmail,
+  IsEnum,
+  IsNumber,
   IsObject,
   IsOptional,
   IsString,
   IsUUID,
   MaxLength,
+  Min,
   MinLength,
 } from 'class-validator';
+import { Type } from 'class-transformer';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { MembershipStatus } from '../../../common/enums/membership-status.enum';
 
 export class CreateMembershipDto {
-  @ApiProperty({ description: 'Membership category UUID', example: 'd0577be3-8547-4952-b88d-e6b77e8be2c7' })
+  @ApiPropertyOptional({ description: 'Membership category UUID (auto-resolved to default active category if omitted by admin)', example: 'd0577be3-8547-4952-b88d-e6b77e8be2c7' })
+  @IsOptional()
   @IsUUID()
-  category_id: string;
+  category_id?: string;
 
   @ApiPropertyOptional({ description: 'Optional user ID if applied by admin' })
   @IsOptional()
@@ -77,4 +84,50 @@ export class CreateMembershipDto {
   @IsOptional()
   @IsString()
   admin_notes?: string;
+
+  @ApiPropertyOptional({ description: 'Optional custom Membership ID (admin only)' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(50)
+  membership_number?: string;
+
+  @ApiPropertyOptional({ enum: MembershipStatus, description: 'Initial membership status (admin only)' })
+  @IsOptional()
+  @IsEnum(MembershipStatus)
+  status?: MembershipStatus;
+
+  @ApiPropertyOptional({ description: 'Membership start date ISO string (admin only)' })
+  @IsOptional()
+  @IsDateString()
+  start_date?: string;
+
+  @ApiPropertyOptional({ description: 'Membership expiry date ISO string (admin only)' })
+  @IsOptional()
+  @IsDateString()
+  expiry_date?: string;
+
+  @ApiPropertyOptional({ description: 'Official designation / position (admin only)' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  membership_position?: string;
+
+  @ApiPropertyOptional({ description: 'Membership type (e.g. Annual, Lifetime, Honorary)' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  membership_type?: string;
+
+  @ApiPropertyOptional({ description: 'Initial payment status (SUCCESS, PENDING, EXEMPT)' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(30)
+  payment_status?: string;
+
+  @ApiPropertyOptional({ description: 'Membership fee amount in INR' })
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber()
+  @Min(0)
+  payment_amount?: number;
 }

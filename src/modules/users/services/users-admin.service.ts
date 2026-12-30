@@ -227,10 +227,15 @@ export class UsersAdminService {
         { status: MembershipStatus.SUSPENDED, updated_by: actingUserId },
       );
     } else if (dto.status === CommonStatus.ACTIVE) {
-      // Sync associated membership status back to ACTIVE
+      // Sync associated membership status back to ACTIVE and clear revocation markers
       await this.dataSource.getRepository(MembershipEntity).update(
         { user_id: id, status: MembershipStatus.SUSPENDED },
-        { status: MembershipStatus.ACTIVE, updated_by: actingUserId },
+        {
+          status: MembershipStatus.ACTIVE,
+          revoked_at: null,
+          revoked_reason: null,
+          updated_by: actingUserId,
+        },
       );
     }
 

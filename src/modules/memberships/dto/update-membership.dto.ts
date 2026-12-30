@@ -1,4 +1,5 @@
 import {
+  IsDateString,
   IsObject,
   IsOptional,
   IsString,
@@ -9,6 +10,14 @@ export class UpdateMembershipDto {
   @IsOptional()
   @IsUUID()
   category_id?: string;
+
+  @IsOptional()
+  @IsDateString()
+  start_date?: string;
+
+  @IsOptional()
+  @IsDateString()
+  expiry_date?: string;
 
   @IsOptional()
   @IsObject()
