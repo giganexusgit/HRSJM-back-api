@@ -92,8 +92,9 @@ export class MembershipsController {
     @Query('email') email?: string,
     @Query('phone') phone?: string,
     @Query('membership_number') membershipNumber?: string,
+    @Query('exclude_id') excludeId?: string,
   ) {
-    return this.membershipsService.checkDuplicate(email, phone, membershipNumber);
+    return this.membershipsService.checkDuplicate(email, phone, membershipNumber, excludeId);
   }
 
   @Throttle({ default: { limit: 15, ttl: 60000 } })

@@ -1629,6 +1629,53 @@ export class MembershipsService {
       }
     }
 
+    if (dto.membership_number !== undefined) {
+      if (!isAdmin) {
+        throw new ForbiddenException({
+          message: 'Only authorized admins can edit membership IDs',
+          code: 'FORBIDDEN_MEMBERSHIP_ID_EDIT',
+        });
+      }
+      const cleanNumber = dto.membership_number.trim().toUpperCase();
+      if (!cleanNumber || !/^[A-Z0-9][A-Z0-9_-]{2,49}$/.test(cleanNumber)) {
+        throw new BadRequestException({
+          message: 'Membership ID must be 3-50 characters (letters, numbers, hyphens, underscores).',
+          code: 'INVALID_MEMBERSHIP_NUMBER',
+        });
+      }
+      const previousNumber = membership.membership_number?.trim().toUpperCase() || null;
+      if (cleanNumber !== previousNumber) {
+        const existingByNum = await this.memberships
+          .createQueryBuilder('m')
+          .where('UPPER(m.membership_number) = :cleanNumber', { cleanNumber })
+          .andWhere('m.id != :id', { id: membership.id })
+          .getOne();
+
+        if (existingByNum) {
+          throw new ConflictException({
+            message: `Membership ID "${cleanNumber}" is already assigned to another member.`,
+            code: 'DUPLICATE_MEMBERSHIP_NUMBER',
+          });
+        }
+
+        const appData = (
+          typeof membership.application_data === 'object' && membership.application_data !== null
+            ? { ...membership.application_data }
+            : {}
+        ) as Record<string, any>;
+        const retired = Array.isArray(appData.retired_membership_numbers)
+          ? [...appData.retired_membership_numbers]
+          : [];
+        if (previousNumber && !retired.includes(previousNumber)) {
+          retired.push(previousNumber);
+        }
+        appData.retired_membership_numbers = retired;
+        appData.membership_number = cleanNumber;
+        membership.application_data = appData;
+        membership.membership_number = cleanNumber;
+      }
+    }
+
     if (dto.kit_fulfillment !== undefined) {
       const appData = (membership.application_data || {}) as Record<string, any>;
       membership.application_data = {
@@ -2712,10 +2759,18 @@ export class MembershipsService {
           } catch { }
         }
         const appVal = appData?.application_id || appData?.applicationId || appData?.membership_number;
-        if (appVal && typeof appVal === 'string' && appVal.startsWith('HRSJM-') && !appVal.startsWith('HRSJM-SEK')) {
-          const num = parseInt(appVal.replace('HRSJM-', ''), 10);
-          if (!isNaN(num) && num > maxNum) {
-            maxNum = num;
+        const candidatesToCheck = [
+          appVal,
+          ...(Array.isArray(appData?.retired_membership_numbers)
+            ? appData.retired_membership_numbers
+            : []),
+        ];
+        for (const item of candidatesToCheck) {
+          if (item && typeof item === 'string' && item.startsWith('HRSJM-') && !item.startsWith('HRSJM-SEK')) {
+            const num = parseInt(item.replace('HRSJM-', ''), 10);
+            if (!isNaN(num) && num > maxNum) {
+              maxNum = num;
+            }
           }
         }
       }
@@ -2757,6 +2812,7 @@ export class MembershipsService {
     email?: string,
     phone?: string,
     membershipNumber?: string,
+    excludeId?: string,
   ): Promise<{
     isDuplicate: boolean;
     field?: 'email' | 'phone' | 'both' | 'membership_number';
@@ -2766,9 +2822,13 @@ export class MembershipsService {
   }> {
     if (membershipNumber && membershipNumber.trim()) {
       const cleanId = membershipNumber.trim().toUpperCase();
-      const existingByNum = await this.memberships.findOne({
-        where: { membership_number: cleanId },
-      });
+      const qb = this.memberships
+        .createQueryBuilder('m')
+        .where('UPPER(m.membership_number) = :cleanId', { cleanId });
+      if (excludeId && excludeId.trim()) {
+        qb.andWhere('m.id != :excludeId', { excludeId: excludeId.trim() });
+      }
+      const existingByNum = await qb.getOne();
       if (existingByNum) {
         return {
           isDuplicate: true,

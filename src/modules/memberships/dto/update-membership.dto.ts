@@ -4,6 +4,7 @@ import {
   IsOptional,
   IsString,
   IsUUID,
+  MaxLength,
 } from 'class-validator';
 
 export class UpdateMembershipDto {
@@ -42,4 +43,9 @@ export class UpdateMembershipDto {
   @IsOptional()
   @IsString()
   membership_position?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(50)
+  membership_number?: string;
 }
