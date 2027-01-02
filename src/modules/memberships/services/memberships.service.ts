@@ -642,19 +642,15 @@ export class MembershipsService {
     }
 
     // reuse extraData from above
-    const isPaid = resolvedInitialPaymentStatus === 'SUCCESS' || extraData.payment_completed === true;
-    shouldBeActive = Boolean(
-      isAdmin
-        ? (resolvedStatusInput
-            ? resolvedStatusInput === MembershipStatus.ACTIVE || resolvedStatusInput === MembershipStatus.APPROVED
-            : isPaid)
-        : false,
-    );
-    let initialStatus: MembershipStatus = isAdmin && resolvedStatusInput
-      ? resolvedStatusInput
-      : shouldBeActive
-        ? MembershipStatus.ACTIVE
-        : MembershipStatus.PENDING;
+    const rawPayInput = String(
+      dto.payment_status || resolvedInitialPaymentStatus || extraData.payment_status || '',
+    )
+      .toUpperCase()
+      .trim();
+    const isPaid =
+      rawPayInput === 'PAID' ||
+      rawPayInput === 'SUCCESS' ||
+      (rawPayInput === '' && extraData.payment_completed === true);
 
     let initialNumber: string;
     if (isAdmin && dto.membership_number?.trim()) {
@@ -673,43 +669,61 @@ export class MembershipsService {
     } else {
       initialNumber = await this.generateMemberNumber();
     }
-
     let initialStartDate: Date | null = null;
     let initialExpiryDate: Date | null = null;
     let initialApprovalDate: Date | null = null;
     let initialRevokedAt: Date | null = null;
 
+    if (dto.expiry_date) {
+      const parsedExp = new Date(dto.expiry_date);
+      if (!Number.isNaN(parsedExp.getTime())) {
+        initialExpiryDate = parsedExp;
+      }
+    }
+
+    let initialStatus: MembershipStatus = MembershipStatus.PENDING;
+    if (isAdmin) {
+      initialStartDate = new Date();
+      initialApprovalDate = new Date();
+      if (!initialExpiryDate) {
+        const validityDays = category.validity_days || 365;
+        const expiry = new Date();
+        expiry.setDate(expiry.getDate() + validityDays);
+        initialExpiryDate = expiry;
+      }
+      const requestedStatus = String(dto.status || '').toUpperCase().trim();
+      if (initialExpiryDate && initialExpiryDate.getTime() < Date.now()) {
+        initialStatus = MembershipStatus.EXPIRED;
+      } else if (requestedStatus === MembershipStatus.INACTIVE || requestedStatus === MembershipStatus.SUSPENDED) {
+        initialStatus = MembershipStatus.INACTIVE;
+      } else if (requestedStatus === MembershipStatus.EXPIRED) {
+        initialStatus = MembershipStatus.EXPIRED;
+      } else {
+        initialStatus = MembershipStatus.ACTIVE;
+      }
+    } else {
+      shouldBeActive = Boolean(isPaid && false);
+      initialStatus = MembershipStatus.PENDING;
+    }
+
+    shouldBeActive = initialStatus === MembershipStatus.ACTIVE;
+
     if (appData) {
       (appData as any).application_id = initialNumber;
       (appData as any).membership_number = initialNumber;
+      if (isAdmin) {
+        (appData as any).payment_status = isPaid ? 'SUCCESS' : 'UNPAID';
+        (appData as any).payment_completed = isPaid;
+      }
     }
 
     if (isAdmin && dto.start_date) {
       initialStartDate = new Date(dto.start_date);
-    } else if (
-      shouldBeActive ||
-      initialStatus === MembershipStatus.EXPIRED ||
-      initialStatus === MembershipStatus.SUSPENDED
-    ) {
-      initialStartDate = new Date();
-    }
-
-    if (isAdmin && dto.expiry_date) {
-      initialExpiryDate = new Date(dto.expiry_date);
-    } else if (initialStartDate) {
-      const validityDays = category.validity_days || 365;
-      const expiry = new Date(initialStartDate);
-      expiry.setDate(expiry.getDate() + validityDays);
-      initialExpiryDate = expiry;
     }
 
     if (shouldBeActive) {
       initialApprovalDate = initialStartDate || new Date();
-    } else if (
-      initialStatus === MembershipStatus.SUSPENDED ||
-      initialStatus === MembershipStatus.REVOKED ||
-      initialStatus === MembershipStatus.CANCELLED
-    ) {
+    } else if (initialStatus === MembershipStatus.INACTIVE) {
       initialRevokedAt = new Date();
     }
 
@@ -735,6 +749,29 @@ export class MembershipsService {
     });
 
     const saved = await this.memberships.save(membership);
+
+    if (isAdmin) {
+      try {
+        await this.usersService.assignMemberRole(targetUserId);
+      } catch {}
+
+      try {
+        const paymentEntity = this.payments.create({
+          membership_id: saved.id,
+          user_id: targetUserId,
+          amount: Number(category.fee || 0),
+          payment_method: isPaid ? 'ADMIN_MANUAL' : 'PENDING',
+          payment_status: isPaid ? PaymentStatus.SUCCESS : PaymentStatus.PENDING,
+          payment_date: isPaid ? new Date() : null,
+          notes: isPaid ? 'Recorded as Paid by admin' : 'Marked as Unpaid by admin',
+          created_by: actingUserId || targetUserId,
+          updated_by: actingUserId || targetUserId,
+        });
+        await this.payments.save(paymentEntity);
+      } catch (payErr) {
+        console.warn('Could not create initial admin membership payment record:', payErr);
+      }
+    }
 
     // Save all application documents into the dedicated application folder (preventing duplicate slots)
     const userNumber = 'USER' + (targetUserId.replace(/\D/g, '').slice(-4) || targetUserId.slice(0, 8).toUpperCase());
@@ -1107,10 +1144,28 @@ export class MembershipsService {
     }
   }
 
+  private async syncExpiredMemberships(): Promise<void> {
+    try {
+      await this.memberships
+        .createQueryBuilder()
+        .update(MembershipEntity)
+        .set({ status: MembershipStatus.EXPIRED })
+        .where('status IN (:...activeStatuses)', {
+          activeStatuses: [MembershipStatus.ACTIVE, MembershipStatus.APPROVED],
+        })
+        .andWhere('expiry_date IS NOT NULL')
+        .andWhere('expiry_date < :now', { now: new Date() })
+        .execute();
+    } catch (err) {
+      console.warn('Could not sync expired memberships:', err);
+    }
+  }
+
   async list(dto: ListMembershipsDto): Promise<{
     items: MembershipEntity[];
     meta: { page: number; limit: number; total: number; totalPages: number };
   }> {
+    await this.syncExpiredMemberships();
     const page = dto.page ?? 1;
     const limit = dto.limit ?? 20;
 
@@ -1131,18 +1186,23 @@ export class MembershipsService {
             userActiveStatus: 'ACTIVE',
             excludeStatuses: [
               MembershipStatus.EXPIRED,
+              MembershipStatus.INACTIVE,
               MembershipStatus.CANCELLED,
               MembershipStatus.REJECTED,
               MembershipStatus.SUSPENDED,
             ],
           },
         );
+      } else if (dto.status === MembershipStatus.EXPIRED) {
+        qb.andWhere('membership.status = :expiredStatus', {
+          expiredStatus: MembershipStatus.EXPIRED,
+        });
       } else if ((dto.status as string) === 'INACTIVE' || dto.status === MembershipStatus.SUSPENDED) {
         qb.andWhere(
           '(membership.status IN (:...inactiveStatuses) OR user.status IN (:...userInactiveStatuses))',
           {
             inactiveStatuses: [
-              MembershipStatus.EXPIRED,
+              MembershipStatus.INACTIVE,
               MembershipStatus.CANCELLED,
               MembershipStatus.REJECTED,
               MembershipStatus.SUSPENDED,
@@ -1243,12 +1303,20 @@ export class MembershipsService {
       (appData.membership_type as string) === 'Donation Seeker' ||
       (membership.category?.name as string) === 'Donation Seeker';
 
+    const appPay = String(appData.payment_status || '').toUpperCase();
+    const rawPay = String(payment?.payment_status || '').toUpperCase();
     const resolvedPaymentStatus =
-      payment?.payment_status ||
-      (appData.payment_status as string) ||
-      (isSeeker
-        ? 'EXEMPT'
-        : 'SUCCESS');
+      rawPay === 'SUCCESS' || rawPay === 'PAID'
+        ? 'SUCCESS'
+        : rawPay === 'PENDING' || rawPay === 'UNPAID' || rawPay === 'FAILED'
+          ? 'UNPAID'
+          : appPay === 'SUCCESS' || appPay === 'PAID'
+            ? 'SUCCESS'
+            : appPay === 'UNPAID' || appPay === 'PENDING'
+              ? 'UNPAID'
+              : isSeeker
+                ? 'EXEMPT'
+                : 'SUCCESS';
 
     membership.payment = payment || null;
     membership.payment_amount = resolvedAmount;
@@ -1285,8 +1353,10 @@ export class MembershipsService {
     active: number;
     expiringSoon: number;
     inactive: number;
+    expired: number;
     pending: number;
   }> {
+    await this.syncExpiredMemberships();
     const applyFilters = (qb: any) => {
       qb.leftJoin('m.user', 'u');
       if (categoryId) {
@@ -1324,6 +1394,7 @@ export class MembershipsService {
         userActiveStatus: 'ACTIVE',
         excludeStatuses: [
           MembershipStatus.EXPIRED,
+          MembershipStatus.INACTIVE,
           MembershipStatus.CANCELLED,
           MembershipStatus.REJECTED,
           MembershipStatus.SUSPENDED,
@@ -1346,17 +1417,22 @@ export class MembershipsService {
     applyFilters(expiringSoonQb);
     const expiringSoon = await expiringSoonQb.getCount();
 
+    const expiredQb = this.memberships
+      .createQueryBuilder('m')
+      .where('m.status = :expiredStatus', { expiredStatus: MembershipStatus.EXPIRED });
+    applyFilters(expiredQb);
+    const expired = await expiredQb.getCount();
+
     const inactiveQb = this.memberships.createQueryBuilder('m');
     applyFilters(inactiveQb);
     inactiveQb.andWhere(
       '(m.status IN (:...statuses) OR u.status IN (:...userInactiveStatuses))',
       {
         statuses: [
-          MembershipStatus.EXPIRED,
+          MembershipStatus.INACTIVE,
           MembershipStatus.SUSPENDED,
           MembershipStatus.CANCELLED,
           MembershipStatus.REJECTED,
-          MembershipStatus.SUSPENDED,
         ],
         userInactiveStatuses: [CommonStatus.INACTIVE],
       },
@@ -1376,6 +1452,7 @@ export class MembershipsService {
       active,
       expiringSoon,
       inactive,
+      expired,
       pending,
     };
   }
@@ -1688,6 +1765,75 @@ export class MembershipsService {
       };
     }
 
+    if (isAdmin && dto.expiry_date !== undefined) {
+      if (dto.expiry_date) {
+        const parsedExp = new Date(dto.expiry_date);
+        if (!Number.isNaN(parsedExp.getTime())) {
+          membership.expiry_date = parsedExp;
+        }
+      }
+    }
+
+    if (isAdmin && dto.status !== undefined) {
+      const nextStatus = String(dto.status).toUpperCase().trim() as MembershipStatus;
+      if (Object.values(MembershipStatus).includes(nextStatus)) {
+        membership.status = nextStatus;
+        if (nextStatus === MembershipStatus.INACTIVE || nextStatus === MembershipStatus.SUSPENDED) {
+          membership.revoked_at = new Date();
+        } else if (nextStatus === MembershipStatus.ACTIVE) {
+          membership.revoked_at = null;
+          membership.revoked_reason = null;
+        }
+      }
+    }
+
+    if (
+      membership.status === MembershipStatus.ACTIVE &&
+      membership.expiry_date &&
+      new Date(membership.expiry_date).getTime() < Date.now()
+    ) {
+      membership.status = MembershipStatus.EXPIRED;
+    }
+
+    if (isAdmin && dto.payment_status !== undefined) {
+      const normalizedPay = String(dto.payment_status).toUpperCase().trim();
+      const isPaid = normalizedPay === 'PAID' || normalizedPay === 'SUCCESS';
+      const appData = (membership.application_data || {}) as Record<string, any>;
+      membership.application_data = {
+        ...appData,
+        payment_status: isPaid ? 'SUCCESS' : 'UNPAID',
+        payment_completed: isPaid,
+      };
+
+      try {
+        const existingPay = await this.payments.findOne({
+          where: { membership_id: membership.id },
+          order: { created_at: 'DESC' },
+        });
+        if (existingPay) {
+          existingPay.payment_status = isPaid ? PaymentStatus.SUCCESS : PaymentStatus.PENDING;
+          existingPay.payment_date = isPaid ? existingPay.payment_date || new Date() : null;
+          existingPay.updated_by = actingUserId;
+          await this.payments.save(existingPay);
+        } else {
+          const newPay = this.payments.create({
+            membership_id: membership.id,
+            user_id: membership.user_id,
+            amount: Number(membership.category?.fee || 0),
+            payment_method: isPaid ? 'ADMIN_MANUAL' : 'PENDING',
+            payment_status: isPaid ? PaymentStatus.SUCCESS : PaymentStatus.PENDING,
+            payment_date: isPaid ? new Date() : null,
+            notes: isPaid ? 'Marked Paid by admin' : 'Marked Unpaid by admin',
+            created_by: actingUserId,
+            updated_by: actingUserId,
+          });
+          await this.payments.save(newPay);
+        }
+      } catch (payErr) {
+        console.warn('Could not sync payment status on membership update:', payErr);
+      }
+    }
+
     membership.updated_by = actingUserId;
     const saved = await this.memberships.save(membership);
 
@@ -1834,6 +1980,7 @@ export class MembershipsService {
     }
 
     if (
+      dto.status === MembershipStatus.INACTIVE ||
       dto.status === MembershipStatus.REVOKED ||
       dto.status === MembershipStatus.SUSPENDED ||
       dto.status === MembershipStatus.CANCELLED
@@ -1878,11 +2025,7 @@ export class MembershipsService {
           });
         }
         if (assignedPos && !isValidMembershipPosition(assignedPos)) {
-          throw new BadRequestException({
-            message: `Invalid membership position '${assignedPos}'. Must be one of the 25 official HRSJM positions.`,
-            code: 'INVALID_MEMBERSHIP_POSITION',
-            details: { position: assignedPos, allowed: MEMBERSHIP_POSITIONS },
-          });
+          membership.membership_position = assignedPos;
         }
       }
       const now = new Date();
@@ -1949,6 +2092,7 @@ export class MembershipsService {
         }
       }
     } else if (
+      dto.status === MembershipStatus.INACTIVE ||
       dto.status === MembershipStatus.SUSPENDED ||
       dto.status === MembershipStatus.CANCELLED
     ) {

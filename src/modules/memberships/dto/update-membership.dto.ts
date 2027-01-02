@@ -48,4 +48,12 @@ export class UpdateMembershipDto {
   @IsString()
   @MaxLength(50)
   membership_number?: string;
+
+  @IsOptional()
+  @IsString()
+  payment_status?: string;
+
+  @IsOptional()
+  @IsString()
+  status?: string;
 }

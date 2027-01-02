@@ -22,6 +22,7 @@ import { RefreshTokenEntity } from '../../users/entities/refresh-token.entity';
 import { UserEntity } from '../../users/entities/user.entity';
 import { MembershipEntity } from '../../memberships/entities/membership.entity';
 import { MembershipCategoryEntity } from '../../membership-categories/entities/membership-category.entity';
+import { MembershipPaymentEntity } from '../../membership-payments/entities/membership-payment.entity';
 import { MembershipStatus } from '../../../common/enums/membership-status.enum';
 import { CommonStatus } from '../../../common/enums/common-status.enum';
 import { UsersService, UserProfile } from '../../users/services/users.service';
@@ -804,7 +805,189 @@ export class AuthService {
    * Loads a user profile or fails loudly — after a successful auth operation the
    * profile must exist; a miss means data inconsistency, not a client error.
    */
-  private async profileOrThrow(userId: string): Promise<UserProfile> {
+  private async resolveMembershipAccess(
+    userId: string,
+    roleNames: string[],
+  ): Promise<{
+    allowed: boolean;
+    reason: 'ACTIVE' | 'INACTIVE' | 'EXPIRED' | 'UNPAID' | 'PENDING' | 'EXEMPT';
+    membership_id?: string;
+    membership_number?: string | null;
+    membership_status?: string;
+    payment_status?: 'PAID' | 'UNPAID' | 'EXEMPT';
+    expiry_date?: string | null;
+    amount_due?: number;
+    message?: string;
+  }> {
+    const isStaffOrAdmin = roleNames.some((r) =>
+      [
+        'SUPER_ADMIN',
+        'ADMIN',
+        'STATE_PRESIDENT',
+        'DISTRICT_PRESIDENT',
+        'CALL_CENTER_EXECUTIVE',
+        'ACCOUNTANT',
+      ].includes(r),
+    );
+    if (isStaffOrAdmin) {
+      return { allowed: true, reason: 'EXEMPT' };
+    }
+
+    const latestMembership = await this.dataSource
+      .getRepository(MembershipEntity)
+      .findOne({
+        where: { user_id: userId },
+        relations: ['category'],
+        order: { created_at: 'DESC' },
+      });
+
+    if (!latestMembership) {
+      return { allowed: true, reason: 'EXEMPT' };
+    }
+
+    // Auto-expire if expiry_date has passed
+    if (
+      (latestMembership.status === MembershipStatus.ACTIVE ||
+        latestMembership.status === MembershipStatus.APPROVED) &&
+      latestMembership.expiry_date &&
+      new Date(latestMembership.expiry_date).getTime() < Date.now()
+    ) {
+      latestMembership.status = MembershipStatus.EXPIRED;
+      await this.dataSource
+        .getRepository(MembershipEntity)
+        .update(latestMembership.id, { status: MembershipStatus.EXPIRED })
+        .catch(() => {});
+    }
+
+    const appData = (latestMembership.application_data || {}) as Record<string, any>;
+    const isSeeker =
+      latestMembership.membership_number?.startsWith('HRSJM-SEK') ||
+      appData.type === 'DONATION_SEEKER' ||
+      appData.membership_type === 'Donation Seeker';
+
+    if (isSeeker) {
+      return {
+        allowed:
+          latestMembership.status !== MembershipStatus.INACTIVE &&
+          latestMembership.status !== MembershipStatus.SUSPENDED &&
+          latestMembership.status !== MembershipStatus.REJECTED,
+        reason:
+          latestMembership.status === MembershipStatus.INACTIVE ||
+          latestMembership.status === MembershipStatus.SUSPENDED
+            ? 'INACTIVE'
+            : 'EXEMPT',
+        membership_id: latestMembership.id,
+        membership_number: latestMembership.membership_number,
+        membership_status: latestMembership.status,
+        payment_status: 'EXEMPT',
+      };
+    }
+
+    const latestPayment = await this.dataSource
+      .getRepository(MembershipPaymentEntity)
+      .findOne({
+        where: { membership_id: latestMembership.id },
+        order: { created_at: 'DESC' },
+      });
+
+    const rawPay = String(
+      latestPayment?.payment_status || appData.payment_status || '',
+    ).toUpperCase();
+    const isPaid =
+      rawPay === 'SUCCESS' ||
+      rawPay === 'PAID' ||
+      (!latestPayment && appData.payment_completed === true) ||
+      (!latestPayment && !appData.payment_status);
+
+    const paymentStatus: 'PAID' | 'UNPAID' = isPaid ? 'PAID' : 'UNPAID';
+    const expiryIso = latestMembership.expiry_date
+      ? new Date(latestMembership.expiry_date).toISOString()
+      : null;
+    const amountDue = Number(latestMembership.category?.fee || latestPayment?.amount || 800);
+
+    if (
+      latestMembership.status === MembershipStatus.INACTIVE ||
+      latestMembership.status === MembershipStatus.SUSPENDED ||
+      latestMembership.status === MembershipStatus.REVOKED ||
+      latestMembership.status === MembershipStatus.CANCELLED ||
+      latestMembership.status === MembershipStatus.REJECTED
+    ) {
+      return {
+        allowed: false,
+        reason: 'INACTIVE',
+        membership_id: latestMembership.id,
+        membership_number: latestMembership.membership_number,
+        membership_status: latestMembership.status,
+        payment_status: paymentStatus,
+        expiry_date: expiryIso,
+        amount_due: amountDue,
+        message:
+          'Your membership has been deactivated by administration. Please contact the HRSJM office.',
+      };
+    }
+
+    if (
+      latestMembership.status === MembershipStatus.PENDING ||
+      latestMembership.status === MembershipStatus.UNDER_REVIEW
+    ) {
+      return {
+        allowed: true,
+        reason: 'PENDING',
+        membership_id: latestMembership.id,
+        membership_number: latestMembership.membership_number,
+        membership_status: latestMembership.status,
+        payment_status: paymentStatus,
+        expiry_date: expiryIso,
+        amount_due: amountDue,
+      };
+    }
+
+    const isExpired =
+      latestMembership.status === MembershipStatus.EXPIRED ||
+      (latestMembership.expiry_date !== null &&
+        new Date(latestMembership.expiry_date).getTime() < Date.now());
+
+    if (isExpired) {
+      return {
+        allowed: false,
+        reason: 'EXPIRED',
+        membership_id: latestMembership.id,
+        membership_number: latestMembership.membership_number,
+        membership_status: MembershipStatus.EXPIRED,
+        payment_status: paymentStatus,
+        expiry_date: expiryIso,
+        amount_due: amountDue,
+        message: 'Your membership has expired. Please renew your membership to restore access.',
+      };
+    }
+
+    if (!isPaid) {
+      return {
+        allowed: false,
+        reason: 'UNPAID',
+        membership_id: latestMembership.id,
+        membership_number: latestMembership.membership_number,
+        membership_status: latestMembership.status,
+        payment_status: 'UNPAID',
+        expiry_date: expiryIso,
+        amount_due: amountDue,
+        message:
+          'Membership payment is pending. Please complete payment to activate full member access.',
+      };
+    }
+
+    return {
+      allowed: true,
+      reason: 'ACTIVE',
+      membership_id: latestMembership.id,
+      membership_number: latestMembership.membership_number,
+      membership_status: latestMembership.status,
+      payment_status: 'PAID',
+      expiry_date: expiryIso,
+    };
+  }
+
+  private async profileOrThrow(userId: string): Promise<UserProfile & { membership_access?: any }> {
     const profile = await this.usersService.getProfile(userId);
     if (!profile) {
       throw new InternalServerErrorException({
@@ -813,7 +996,13 @@ export class AuthService {
         details: null,
       });
     }
-    return profile;
+    try {
+      const roleNames = profile.roles.map((r) => r.name);
+      const membership_access = await this.resolveMembershipAccess(userId, roleNames);
+      return { ...profile, membership_access };
+    } catch {
+      return profile;
+    }
   }
 
   private refreshTokenExpiry(): Date {
@@ -936,8 +1125,10 @@ export class AuthService {
     }
 
     if (
+      latestMembership.status === MembershipStatus.INACTIVE ||
       latestMembership.status === MembershipStatus.SUSPENDED ||
-      latestMembership.status === MembershipStatus.CANCELLED
+      latestMembership.status === MembershipStatus.CANCELLED ||
+      latestMembership.status === MembershipStatus.REVOKED
     ) {
       await this.auditService.record({
         event: 'AUTH_LOGIN_BLOCKED_MEMBERSHIP_SUSPENDED',
@@ -948,7 +1139,7 @@ export class AuthService {
         userAgent,
       });
       throw new ForbiddenException({
-        message: 'Your membership account has been suspended. Contact the HRSJM office.',
+        message: 'Your membership account has been deactivated. Contact the HRSJM office.',
         code: 'ACCOUNT_DISABLED',
         details: null,
       });

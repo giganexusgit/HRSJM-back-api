@@ -386,7 +386,15 @@ export class MembershipPaymentsService implements OnModuleInit {
       });
 
       if (membership) {
-        membership.status = MembershipStatus.ACTIVE;
+        const isManuallyDeactivated =
+          membership.status === MembershipStatus.INACTIVE ||
+          membership.status === MembershipStatus.SUSPENDED ||
+          membership.status === MembershipStatus.REVOKED ||
+          membership.status === MembershipStatus.CANCELLED;
+
+        if (!isManuallyDeactivated) {
+          membership.status = MembershipStatus.ACTIVE;
+        }
         if (!membership.start_date) {
           membership.start_date = now;
         }
@@ -394,6 +402,11 @@ export class MembershipPaymentsService implements OnModuleInit {
           membership.approval_date = now;
         }
         const appData = (membership.application_data || {}) as Record<string, any>;
+        membership.application_data = {
+          ...appData,
+          payment_status: 'SUCCESS',
+          payment_completed: true,
+        };
         const validityInfo = resolveMembershipValidityDays(
           membership.category?.name,
           appData.membership_type,

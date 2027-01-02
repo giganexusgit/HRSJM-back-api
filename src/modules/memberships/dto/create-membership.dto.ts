@@ -91,10 +91,10 @@ export class CreateMembershipDto {
   @MaxLength(50)
   membership_number?: string;
 
-  @ApiPropertyOptional({ enum: MembershipStatus, description: 'Initial membership status (admin only)' })
+  @ApiPropertyOptional({ description: 'Initial membership status (ACTIVE / INACTIVE / EXPIRED)' })
   @IsOptional()
-  @IsEnum(MembershipStatus)
-  status?: MembershipStatus;
+  @IsString()
+  status?: string;
 
   @ApiPropertyOptional({ description: 'Membership start date ISO string (admin only)' })
   @IsOptional()
@@ -103,7 +103,7 @@ export class CreateMembershipDto {
 
   @ApiPropertyOptional({ description: 'Membership expiry date ISO string (admin only)' })
   @IsOptional()
-  @IsDateString()
+  @IsString()
   expiry_date?: string;
 
   @ApiPropertyOptional({ description: 'Official designation / position (admin only)' })
@@ -112,13 +112,13 @@ export class CreateMembershipDto {
   @MaxLength(100)
   membership_position?: string;
 
-  @ApiPropertyOptional({ description: 'Membership type (e.g. Annual, Lifetime, Honorary)' })
+  @ApiPropertyOptional({ description: 'Membership type (e.g. Annual, Honorary)' })
   @IsOptional()
   @IsString()
   @MaxLength(100)
   membership_type?: string;
 
-  @ApiPropertyOptional({ description: 'Initial payment status (SUCCESS, PENDING, EXEMPT)' })
+  @ApiPropertyOptional({ description: 'Payment status (PAID / UNPAID / SUCCESS / PENDING / EXEMPT)' })
   @IsOptional()
   @IsString()
   @MaxLength(30)
