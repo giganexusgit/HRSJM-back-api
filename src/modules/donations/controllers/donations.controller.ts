@@ -1,6 +1,7 @@
 import {
   Body,
   Controller,
+  Delete,
   Get,
   Param,
   ParseUUIDPipe,
@@ -73,6 +74,21 @@ export class DonationsController {
     @AuthenticatedUser() user?: { sub: string },
   ) {
     return this.donationsService.refund(id, dto ?? {}, user?.sub ?? '');
+  }
+
+  @Delete(':id')
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard, PermissionsGuard)
+  @RequirePermissions('donation.manage')
+  @ApiOperation({
+    summary:
+      'Permanently delete a donation and its linked payment, receipt, and ledger entries (admin)',
+  })
+  remove(
+    @Param('id', ParseUUIDPipe) id: string,
+    @AuthenticatedUser() user?: { sub: string },
+  ) {
+    return this.donationsService.remove(id, user?.sub ?? '');
   }
 }
 

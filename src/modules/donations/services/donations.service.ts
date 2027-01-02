@@ -5,10 +5,11 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, Repository } from 'typeorm';
+import { DataSource, In, Repository } from 'typeorm';
 import { DonationEntity } from '../entities/donation.entity';
 import { DonationRefundEntity } from '../entities/donation-refund.entity';
 import { DonationPaymentEntity } from '../../donation-payments/entities/donation-payment.entity';
+import { ReceiptEntity } from '../../membership-payments/entities/receipt.entity';
 import { AccountingEntryEntity } from '../../accounting/entities/accounting-entry.entity';
 import {
   EntryType,
@@ -330,5 +331,73 @@ export class DonationsService {
       refund: result.refund,
       reversal_entry_number: result.reversal.entry_number,
     };
+  }
+
+  async remove(
+    id: string,
+    actingUserId: string,
+  ): Promise<{ deleted: true; id: string }> {
+    const donation = await this.donations.findOne({ where: { id } });
+    if (!donation) {
+      throw new NotFoundException({
+        message: 'Donation not found',
+        code: 'DONATION_NOT_FOUND',
+        details: { donation_id: id },
+      });
+    }
+
+    await this.dataSource.transaction(async (manager) => {
+      const payments = await manager.find(DonationPaymentEntity, {
+        where: { donation_id: id },
+      });
+      const paymentIds = payments.map((p) => p.id);
+
+      if (paymentIds.length > 0) {
+        // Delete linked receipts before accounting entries / payments
+        await manager.delete(ReceiptEntity, {
+          donation_payment_id: In(paymentIds),
+        });
+
+        const entries = await manager.find(AccountingEntryEntity, {
+          where: {
+            reference_type: ReferenceType.DONATION_PAYMENT,
+            reference_id: In(paymentIds),
+          },
+        });
+        const entryIds = entries.map((e) => e.id);
+
+        if (entryIds.length > 0) {
+          // Delete reversal entries first because reversal_of_entry_id has ON DELETE RESTRICT
+          await manager.delete(AccountingEntryEntity, {
+            reversal_of_entry_id: In(entryIds),
+          });
+          await manager.delete(AccountingEntryEntity, {
+            id: In(entryIds),
+          });
+        }
+
+        // Cascades payment_transactions & donation_refunds
+        await manager.delete(DonationPaymentEntity, {
+          donation_id: id,
+        });
+      }
+
+      await manager.delete(DonationEntity, { id });
+    });
+
+    await this.audit.record({
+      event: 'donation.deleted',
+      actorId: actingUserId,
+      entityType: 'donations',
+      entityId: id,
+      metadata: {
+        donorName: donation.donor_name,
+        donorMobile: donation.donor_mobile,
+        amount: donation.amount,
+        status: donation.status,
+      },
+    });
+
+    return { deleted: true, id };
   }
 }

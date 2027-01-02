@@ -183,4 +183,43 @@ describe('DonationsService (refund)', () => {
       service.refund('don-1', {}, 'admin-1'),
     ).rejects.toThrow(BadRequestException);
   });
+
+  describe('remove', () => {
+    it('deletes donation along with linked receipts, accounting entries, and payments', async () => {
+      donationsRepo.findOne.mockResolvedValue({
+        ...makeDonation(),
+        donor_name: 'Mubasshir Farooqui',
+        donor_mobile: '8850248290',
+      });
+
+      const mockFind = jest
+        .fn()
+        .mockResolvedValueOnce([{ id: 'dpay-1' }])
+        .mockResolvedValueOnce([{ id: 'je-1' }]);
+      const mockDelete = jest.fn().mockResolvedValue({ affected: 1 });
+
+      dataSource.transaction.mockImplementation(async (callback) =>
+        callback({ find: mockFind, delete: mockDelete }),
+      );
+
+      const res = await service.remove('don-1', 'admin-1');
+
+      expect(res).toEqual({ deleted: true, id: 'don-1' });
+      expect(mockFind).toHaveBeenCalledTimes(2);
+      expect(mockDelete).toHaveBeenCalledTimes(5);
+      expect(audit.record).toHaveBeenCalledWith(
+        expect.objectContaining({
+          event: 'donation.deleted',
+          actorId: 'admin-1',
+          entityId: 'don-1',
+        }),
+      );
+    });
+
+    it('throws NotFoundException when deleting unknown donation', async () => {
+      await expect(service.remove('unknown', 'admin-1')).rejects.toThrow(
+        NotFoundException,
+      );
+    });
+  });
 });
